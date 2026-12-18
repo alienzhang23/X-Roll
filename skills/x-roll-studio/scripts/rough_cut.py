@@ -48,6 +48,33 @@ def digest(path):
     return h.hexdigest()
 
 
+def audio_dbfs(path):
+    """Extract 16kHz mono float32 samples and 10ms RMS dBFS curve."""
+    import numpy as np
+    raw = run("ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0",
+              "-ac", "1", "-ar", "16000", "-f", "f32le", "-")
+    samples = np.frombuffer(raw, dtype="<f4")
+    windows = samples[:len(samples)//160*160].reshape(-1, 160)
+    rms = np.sqrt(np.mean(windows ** 2, axis=1))
+    dbfs = 20.0 * np.log10(np.maximum(rms, 1e-9))
+    return samples, dbfs
+
+
+def adaptive_threshold(dbfs):
+    """Compute adaptive pause threshold from 15th/90th dBFS percentiles."""
+    import numpy as np
+    if len(dbfs) == 0:
+        return dict(noiseFloorDb=-60.0, speechDb=-20.0, pauseThresholdDb=-40.0)
+    noise_p15 = float(np.percentile(dbfs, 15))
+    speech_p90 = float(np.percentile(dbfs, 90))
+    if speech_p90 - noise_p15 >= 8.0:
+        thresh = min(speech_p90 - 8.0, max(-40.0, noise_p15 + 8.0))
+    else:
+        thresh = min(-12.0, max(-40.0, speech_p90 - 6.0))
+    return dict(noiseFloorDb=round(noise_p15, 2), speechDb=round(speech_p90, 2),
+                pauseThresholdDb=round(thresh, 2))
+
+
 def analyze(args):
     import numpy as np
     from faster_whisper import WhisperModel
@@ -62,13 +89,16 @@ def analyze(args):
     if not args.model or not Path(args.model).is_dir():
         raise ValueError("用 --model 指定本地多语言 faster-whisper 模型目录")
     model = WhisperModel(args.model, device="cpu", compute_type="int8", local_files_only=True)
-    samples = np.frombuffer(run("ffmpeg", "-v", "error", "-i", source, "-map", "0:a:0",
-                                "-ac", "1", "-ar", "16000", "-f", "f32le", "-"), dtype="<f4")
-    # 10 ms windows locate quiet cuts independently of ASR punctuation.
-    windows = samples[:len(samples)//160*160].reshape(-1, 160)
-    quiet = np.sqrt(np.mean(windows ** 2, axis=1)) < 10 ** (-40 / 20)
+    samples, dbfs = audio_dbfs(source)
+    audio_stats = adaptive_threshold(dbfs)
+    thresh = audio_stats["pauseThresholdDb"]
+    # 10 ms windows locate quiet cuts using adaptive noise floor.
+    quiet = dbfs < thresh
     edges = np.flatnonzero(np.diff(np.r_[False, quiet, False])).reshape(-1, 2)
-    pauses = [{"start": a/100, "end": b/100} for a, b in edges if b-a > 35]
+    pauses = [
+        dict(start=round(int(a)/100, 2), end=round(int(b)/100, 2), duration=round(int(b-a)/100, 2))
+        for a, b in edges if b - a >= 20
+    ]
     options = dict(language=args.language, condition_on_previous_text=False, word_timestamps=True)
     segments, _ = model.transcribe(samples, vad_filter=True, **options)
     words, cues = [], []
@@ -78,22 +108,90 @@ def analyze(args):
             words.append(dict(start=w.start, end=w.end, text=w.word, probability=w.probability))
     # Recheck isolated takes without a prompt so a restart is less easily swallowed.
     checks = []
-    start = 0
-    for gap in pauses + [{"start": len(samples)/16000, "end": len(samples)/16000}]:
+    start = 0.0
+    prev_gap = 0.12
+    total_dur = len(samples) / 16000.0
+    for gap in pauses + [dict(start=total_dur, end=total_dur, duration=0.0)]:
         end = gap["start"]
-        if end - start >= .12 and pauses:
-            clip = samples[max(0, round((start-.1)*16000)):round((end+.1)*16000)]
+        gap_after = gap["duration"]
+        if end - start >= .10 and pauses:
+            pad_l = min(0.06, prev_gap / 2.0)
+            pad_r = min(0.06, gap_after / 2.0) if gap_after > 0 else 0.06
+            clip_s = max(0.0, start - pad_l)
+            clip_e = min(total_dur, end + pad_r)
+            clip = samples[round(clip_s * 16000):round(clip_e * 16000)]
             parts, _ = model.transcribe(clip, vad_filter=False, **options)
             parts = list(parts)
-            offset = max(0, start-.1)
-            local_words = [dict(start=offset+w.start, end=offset+w.end, text=w.word)
+            local_words = [dict(start=round(clip_s+w.start, 2), end=round(clip_s+w.end, 2), text=w.word)
                            for part in parts for w in part.words or []]
-            checks.append(dict(start=start, end=end, text="".join(s.text for s in parts),
-                               words=local_words))
+            seg_db = dbfs[int(round(start * 100)):int(round(end * 100))]
+            max_db = round(float(np.max(seg_db)), 1) if len(seg_db) else -99.0
+            mean_db = round(float(np.mean(seg_db)), 1) if len(seg_db) else -99.0
+            checks.append(dict(start=round(start, 2), end=round(end, 2),
+                               text="".join(s.text for s in parts), words=local_words,
+                               maxDb=max_db, meanDb=mean_db,
+                               gapBefore=round(prev_gap, 2), gapAfter=round(gap_after, 2)))
         start = gap["end"]
+        prev_gap = gap_after
+
+    # Detect Whisper swallowing/stutter suspects for agent review.
+    suspects = []
+    for w in words:
+        dur = w["end"] - w["start"]
+        if (len(w["text"].strip()) <= 2 and dur >= 0.45) or dur >= 0.65:
+            wa = max(0, int(round(w["start"] * 100)))
+            wb = min(len(dbfs), int(round(w["end"] * 100)))
+            seg = dbfs[wa:wb]
+            act = round(float(np.mean(seg > thresh)), 2) if len(seg) else 0.0
+            dip_edges = np.flatnonzero(np.diff(np.r_[False, seg < thresh, False])).reshape(-1, 2) if len(seg) else []
+            dips = [(int(x), int(y)) for x, y in dip_edges if y - x >= 12]
+            entry = dict(type="long_word", start=round(w["start"], 2), end=round(w["end"], 2),
+                         duration=round(dur, 2), text=w["text"], activeRatio=act)
+            if dips:
+                dx, dy = max(dips, key=lambda p: p[1] - p[0])
+                entry["dip"] = [round((wa + dx) / 100, 2), round((wa + dy) / 100, 2)]
+            suspects.append(entry)
+
+    hallucination_kws = ("字幕", "索兰娅", "请不吝点赞", "谢谢观看", "订阅", "Amara")
+    for ck_idx, ck in enumerate(checks):
+        ca = max(0, int(round(ck["start"] * 100)))
+        cb = min(len(dbfs), int(round(ck["end"] * 100)))
+        seg = dbfs[ca:cb]
+        if len(seg):
+            dip_edges = np.flatnonzero(np.diff(np.r_[False, seg < thresh, False])).reshape(-1, 2)
+            for dx, dy in dip_edges:
+                if dx < 5 or dy > len(seg) - 5:
+                    continue
+                if 12 <= dy - dx < 20:
+                    ds, de = round((ca + int(dx)) / 100, 2), round((ca + int(dy)) / 100, 2)
+                    entry = dict(type="internal_dip", checkIndex=ck_idx,
+                                 start=ds, end=de, duration=round((int(dy) - int(dx)) / 100, 2))
+                    if ds - ck["start"] >= 0.25 and ck["end"] - de >= 0.25:
+                        l_clip = samples[round(max(0.0, ck["start"] - 0.04) * 16000):round(ds * 16000)]
+                        r_clip = samples[round(de * 16000):round(min(total_dur, ck["end"] + 0.04) * 16000)]
+                        l_parts, _ = model.transcribe(l_clip, vad_filter=False, **options)
+                        r_parts, _ = model.transcribe(r_clip, vad_filter=False, **options)
+                        entry["leftText"] = "".join(s.text for s in l_parts).strip()
+                        entry["rightText"] = "".join(s.text for s in r_parts).strip()
+                    suspects.append(entry)
+        if ck["maxDb"] < audio_stats["speechDb"] - 8.0 or any(kw in ck["text"] for kw in hallucination_kws):
+            suspects.append(dict(type="possible_hallucination", checkIndex=ck_idx,
+                                 start=ck["start"], end=ck["end"], maxDb=ck["maxDb"], text=ck["text"].strip()))
+
+    wmask = np.zeros(len(dbfs), dtype=bool)
+    for w in words:
+        wmask[max(0, int(round((w["start"] - 0.10) * 100))):min(len(dbfs), int(round((w["end"] + 0.10) * 100)))] = True
+    gap_mask = (~wmask) & (dbfs > thresh + 4.0)
+    gap_edges = np.flatnonzero(np.diff(np.r_[False, gap_mask, False])).reshape(-1, 2)
+    for a, b in gap_edges:
+        if b - a >= 12:
+            suspects.append(dict(type="high_energy_gap", start=round(int(a)/100, 2), end=round(int(b)/100, 2),
+                                 duration=round(int(b-a)/100, 2), maxDb=round(float(np.max(dbfs[a:b])), 1)))
+
     args.work.mkdir(parents=True)
     evidence = dict(source=str(source), sha256=digest(source), duration=duration,
-                    words=words, cues=cues, pauses=pauses, checks=checks)
+                    audioStats=audio_stats, words=words, cues=cues,
+                    pauses=pauses, checks=checks, suspects=suspects)
     save(args.work / "analysis.json", evidence)
     save(args.work / "plan.json", dict(speed=1.2, review=[], clips=[
         dict(start=0, end=duration, reason="待复核：整段保留")]))
@@ -213,16 +311,36 @@ def render(args):
             raise ValueError("输出轨道、帧数或音画时长不匹配")
         stats = measure(output)
         loudness, peak = float(stats["input_i"]), float(stats["input_tp"])
+        import numpy as np
+        _, out_dbfs = audio_dbfs(output)
+        out_stats = adaptive_threshold(out_dbfs)
+        out_thresh = out_stats["pauseThresholdDb"]
+        seams = []
+        for i in range(1, len(cuts)):
+            t_seam = cuts[i]["firstFrame"] / FPS
+            idx = int(round(t_seam * 100))
+            s_peak = round(float(np.max(out_dbfs[max(0, idx-3):min(len(out_dbfs), idx+3)])), 1) if len(out_dbfs) else -99.0
+            l_idx = idx
+            while l_idx > 0 and out_dbfs[l_idx - 1] < out_thresh:
+                l_idx -= 1
+            r_idx = idx
+            while r_idx < len(out_dbfs) and out_dbfs[r_idx] < out_thresh:
+                r_idx += 1
+            q_gap = round((r_idx - l_idx) / 100.0, 2)
+            seams.append(dict(index=i, time=round(t_seam, 2), seamPeakDb=s_peak,
+                              quietGap=q_gap, ok=(s_peak <= out_thresh + 3.0 and 0.14 <= q_gap <= 0.65)))
+        bad_seams = sum(1 for sm in seams if not sm["ok"])
         report = dict(source=str(source), sha256=data["sha256"], sourceDuration=data["duration"],
                       speed=plan["speed"], fps=FPS, frames=frames, clips=cuts, removed=removed,
                       review=plan.get("review", []), outputSha256=digest(output),
                       duration=float(info["format"]["duration"]), width=v["width"], height=v["height"],
                       bitrate=int(info["format"]["bit_rate"]), lufs=loudness, truePeak=peak,
-                      audioOK=abs(loudness+16)<=1 and peak<=-1)
+                      audioOK=abs(loudness+16)<=1 and peak<=-1, seams=seams)
         save(args.out / "timeline.json", report)
         save(args.out / "transcript.json", cues)
         output.rename(args.out / output.name)
-        print(f"{args.out} | {frames} frames | {loudness} LUFS-I | {peak} dBTP")
+        warn = f" | {bad_seams} seams flagged" if bad_seams else ""
+        print(f"{args.out} | {frames} frames | {loudness} LUFS-I | {peak} dBTP{warn}")
         if not report["audioOK"]:
             raise ValueError("响度或峰值未达标，保留输出供复查")
 
