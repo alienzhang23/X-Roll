@@ -18,18 +18,35 @@ export async function queryMotion(command, args) {
     if (!response.ok) throw new Error('X-Roll Motion 返回 HTTP ' + response.status);
     return response.json();
   }
-  const {packages, kits = [], categories = []} = await request('/v1/me/catalog');
+  const {packages = [], assets = [], kits = [], categories = []} = await request('/v1/me/catalog');
   if (command === 'motion-catalog' && !args.length) {
-    return {categories, kits, packages: packages.map(({id, version, name, category, tags, formats, parameterSchema}) => ({
-      id, version, name, category, tags, formats, parameterSchema,
-    }))};
+    return {
+      categories,
+      kits,
+      packages: packages.map(({id, version, name, category, tags, formats, parameterSchema, binding, defaultStyle}) => ({
+        id, version, name, category, tags, formats, parameterSchema,
+        ...(binding ? {binding} : {}),
+        ...(defaultStyle ? {defaultStyle} : {}),
+      })),
+      styles: assets.filter(a => a.kind === 'style').map(({id, version, name, category, tags, source}) => ({
+        id, version, name, category, tags,
+        bindings: source?.bindings, font: source?.font, background: source?.background, tokens: source?.tokens,
+      })),
+      fonts: assets.filter(a => a.kind === 'font').map(({id, version, name, category, tags, source}) => ({
+        id, version, name, category, tags, family: source?.family, sample: source?.sample,
+      })),
+      backgrounds: assets.filter(a => a.kind === 'background').map(({id, version, name, category, tags, source}) => ({
+        id, version, name, category, tags, type: source?.type,
+        ...(source?.type === 'motion' ? {durationInFrames: source.durationInFrames, parameterSchema: source.parameterSchema} : {}),
+      })),
+    };
   }
   const [id, version] = args;
   if (command !== 'motion-test' || args.length !== 2 ||
       !/^[a-z][a-z0-9-]{1,63}$/.test(id) || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version)) {
-    throw new Error('用法为 motion-catalog 或 motion-test <模板 ID> <版本>。');
+    throw new Error('用法为 motion-catalog 或 motion-test <资产 ID> <版本>。');
   }
-  const item = packages.find(entry => entry.id === id && entry.version === version);
+  const item = [...packages, ...assets].find(entry => entry.id === id && entry.version === version);
   if (!item) throw new Error('已授权目录中没有该版本。');
   const link = await request('/v1/packages/' + id + '/versions/' + version + '/download', 'POST');
   const url = new URL(link.url);
@@ -56,5 +73,5 @@ export async function queryMotion(command, args) {
   }
   const {manifest} = JSON.parse(payload);
   if (manifest.id !== id || manifest.version !== version) throw new Error('模板包版本不匹配。');
-  return {id, version, name: item.name, bytes: size, sha256: link.sha256, signatureVerified: true};
+  return {kind: manifest.kind || 'template', id, version, name: item.name, bytes: size, sha256: link.sha256, signatureVerified: true};
 }

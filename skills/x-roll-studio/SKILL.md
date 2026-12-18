@@ -17,9 +17,9 @@ Use [scripts/xroll.mjs](scripts/xroll.mjs) from this skill directory with Node.j
 
 ## X-Roll Motion online distribution
 
-Run `node <skill-dir>/scripts/xroll.mjs motion-catalog` to read authorized categories, tags, packages and kits. Use `motion-test <id> <version>`
-to download the signed package in memory, verify SHA-256 and the pinned release signature,
-and report its version. These two commands work without a local editor session.
+Run `node <skill-dir>/scripts/xroll.mjs motion-catalog` to read authorized categories, tags, kits, and all four asset libraries (`packages` templates, `styles`, `fonts`, and `backgrounds`). Use `motion-test <id> <version>`
+to download any authorized signed package (template, style, font, or background) in memory, verify SHA-256 and the pinned release signature,
+and report its kind and version. These two commands work without a local editor session.
 Pass the API Key via the `XROLL_MOTION_KEY` environment variable for the current process.
 Never print, log or persist the key, including in commands, skill files, repositories, project JSON and generated output.
 This verifies distribution. Local installation and editor rendering use the editor workflow below.
