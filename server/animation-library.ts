@@ -16,7 +16,7 @@ import { libraryTemplateLabels } from '../src/templates/library-labels';
 import type { TemplateValues } from '../src/templates/types';
 import { resolveFontStack, resolveTheme, type ProjectTheme } from '../src/theme';
 import { inspectMedia } from './media';
-import type { motionCloud } from './xroll-motion-cloud';
+import { isMotionCloudError, type motionCloud } from './xroll-motion-cloud';
 
 const unavailable = '素材库服务未连接。请启动 Animation Library 后刷新目录。';
 const mediaPath = /^\/media\/[a-f\d]{64}\.(?:mp4|mov|webm)$/;
@@ -196,6 +196,15 @@ export function animationLibrary(address: string | undefined, assetDirectory: (i
       return { ...local, templates: [...templates.values()], kits: [...kits.values()], categories: online.categories };
     } catch (error) {
       signal?.throwIfAborted();
+      if (isMotionCloudError(error)) {
+        return {
+          ...local,
+          cloudError: error.message,
+          ...(error.code ? { cloudErrorCode: error.code } : {}),
+          ...(error.boundDevice ? { cloudBoundDevice: error.boundDevice } : {}),
+          ...(error.manageUrl ? { cloudManageUrl: error.manageUrl } : {}),
+        };
+      }
       return { ...local, cloudError: error instanceof Error ? error.message : '无法同步线上目录。' };
     }
   }

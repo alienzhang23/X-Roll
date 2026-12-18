@@ -5,7 +5,14 @@ import type { SubtitleProgress, SubtitleResult } from './subtitles';
 export async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, options);
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || '本地请求失败。');
+  if (!res.ok) {
+    throw Object.assign(new Error(data.error || '本地请求失败。'), {
+      status: res.status,
+      ...(data.code ? { code: data.code } : {}),
+      ...(data.boundDevice ? { boundDevice: data.boundDevice } : {}),
+      ...(data.manageUrl ? { manageUrl: data.manageUrl } : {}),
+    });
+  }
   return data;
 }
 

@@ -4,12 +4,38 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { isLibraryRef, type LibraryRef, type LibraryKit, type LibraryTemplate } from '../src/animation-library';
+import { getDeviceIdentity, type DeviceIdentity } from './device-identity';
 
 const origin = 'https://xroll.xyz';
 const maxBytes = 4 * 1024 * 1024;
 const tokenPattern = /^xrm_[A-Za-z0-9_-]{43}$/;
 const digestPattern = /^[0-9a-f]{64}$/;
 const cacheMs = 24 * 60 * 60 * 1000;
+
+export type BoundDeviceInfo = { name?: string; platform?: string | null; boundAt?: string | null };
+
+export class MotionCloudError extends Error {
+  readonly code?: string;
+  readonly status?: number;
+  readonly boundDevice?: BoundDeviceInfo;
+  readonly manageUrl?: string;
+
+  constructor(
+    message: string,
+    options?: { status?: number; code?: string; boundDevice?: BoundDeviceInfo; manageUrl?: string },
+  ) {
+    super(message);
+    this.name = 'MotionCloudError';
+    this.status = options?.status;
+    this.code = options?.code;
+    this.boundDevice = options?.boundDevice;
+    this.manageUrl = options?.manageUrl;
+  }
+}
+
+export function isMotionCloudError(error: unknown): error is MotionCloudError {
+  return error instanceof MotionCloudError;
+}
 type Release = LibraryRef & {
   name: string; description: string; tags: string[]; category?: string;
   formats: LibraryTemplate['source']['formats'];
@@ -84,7 +110,12 @@ function isRelease(raw: unknown): raw is Release {
     typeof r.signature === 'string' && /^[A-Za-z0-9+/]{86}==$/.test(r.signature);
 }
 
-export function motionCloud(envKey?: string, storage = windowsCredentials(), fetcher = fetch) {
+export function motionCloud(
+  envKey?: string,
+  storage = windowsCredentials(),
+  fetcher = fetch,
+  deviceProvider: () => Promise<DeviceIdentity> = getDeviceIdentity,
+) {
   let current: Promise<string | undefined> | undefined;
   let snapshot: Snapshot | undefined;
   let syncing: Promise<Snapshot> | undefined;
@@ -95,13 +126,46 @@ export function motionCloud(envKey?: string, storage = windowsCredentials(), fet
   let mutations: Promise<unknown> = Promise.resolve();
 
   async function request(path: string, key: string, method?: string, etag?: string) {
+    const device = await deviceProvider().catch(() => {
+      throw new MotionCloudError('无法生成本机设备标识，请检查系统权限后重试。', { status: 500, code: 'DEVICE_IDENTITY_ERROR' });
+    });
     const response = await fetcher(origin + path, {
       method, redirect: 'error', signal: AbortSignal.timeout(12000),
-      headers: { Authorization: 'Bearer ' + key, ...(etag ? { 'If-None-Match': etag } : {}) },
+      headers: {
+        Authorization: 'Bearer ' + key,
+        'X-XRM-Device-Id': device.id,
+        'X-XRM-Device-Name': encodeURIComponent(device.name),
+        'X-XRM-Device-Platform': device.platform,
+        'X-XRM-App-Version': device.appVersion,
+        ...(etag ? { 'If-None-Match': etag } : {}),
+      },
     }).catch(() => { throw new Error('无法连接 xroll.xyz，请检查网络后刷新。'); });
-    if (response.status === 401) throw new Error('X-Roll Motion Key 无效或已撤销，请重新连接。');
-    if (response.status === 403) throw new Error('当前账号无此模板版本的下载权限。');
-    if (!response.ok && response.status !== 304) throw new Error('X-Roll Motion 暂时不可用。');
+    if (response.status === 304) return response;
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as {
+        error?: string;
+        code?: string;
+        boundDevice?: BoundDeviceInfo;
+        manageUrl?: string;
+      } | null;
+      const code = typeof body?.code === 'string' ? body.code : undefined;
+      if (code === 'KEY_BOUND_TO_OTHER_DEVICE' || code === 'ACCOUNT_DEVICE_LIMIT' ||
+          code === 'DEVICE_ALREADY_BOUND_OTHER_KEY' || code === 'DEVICE_ID_REQUIRED') {
+        throw new MotionCloudError(body?.error || '设备绑定校验未通过，请前往官网管理设备。', {
+          status: response.status,
+          code,
+          boundDevice: body?.boundDevice,
+          manageUrl: body?.manageUrl || origin + '/#connect',
+        });
+      }
+      if (response.status === 401) {
+        throw new MotionCloudError(body?.error || 'X-Roll Motion Key 无效或已撤销，请重新连接。', { status: 401, code });
+      }
+      if (response.status === 403) {
+        throw new MotionCloudError(body?.error || '当前账号无此模板版本的下载权限。', { status: 403, code });
+      }
+      throw new MotionCloudError(body?.error || 'X-Roll Motion 暂时不可用。', { status: response.status, code });
+    }
     return response;
   }
 
@@ -191,7 +255,15 @@ export function motionCloud(envKey?: string, storage = windowsCredentials(), fet
   }
 
   return {
-    status: async () => ({ connected: !!await read(), managedByEnvironment: !!envKey, persistent: process.platform === 'win32' }),
+    status: async () => {
+      const device = await deviceProvider().catch(() => undefined);
+      return {
+        connected: !!await read(),
+        managedByEnvironment: !!envKey,
+        persistent: process.platform === 'win32',
+        ...(device ? { device: { name: device.name, platform: device.platform, fingerprint: device.fingerprint } } : {}),
+      };
+    },
     change, download,
     directory: async (force = false) => {
       const { releases, kits, categories } = await catalog(force);

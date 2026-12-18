@@ -44,6 +44,9 @@ export type LibraryCatalog = {
   categories?: string[];
   error?: string;
   cloudError?: string;
+  cloudErrorCode?: string;
+  cloudBoundDevice?: { name?: string; platform?: string | null; boundAt?: string | null };
+  cloudManageUrl?: string;
 };
 export type LibraryClip = LibraryRef & {
   name: string; format: LibraryFormat; params: TemplateValues;

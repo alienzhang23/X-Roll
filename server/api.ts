@@ -21,7 +21,7 @@ import { ffprobe, run } from './process';
 import { inspectMedia } from './media';
 import type { VideoSources } from './presenter-frames';
 import { addProposals, renderLibraryProposals } from './proposals';
-import { motionCloud } from './xroll-motion-cloud';
+import { isMotionCloudError, motionCloud } from './xroll-motion-cloud';
 import { animationLibrary, nativeLibraryId, nativeTemplateCatalog } from './animation-library';
 import { isLibraryClip, isLibraryRef } from '../src/animation-library';
 import { preparePreset } from './tap';
@@ -671,8 +671,19 @@ export function localEditorApi(env: Record<string, string | undefined> = process
       }
       return json(res, { error: '没有找到请求的资源。' }, 404);
     } catch (error) {
-      if (!res.headersSent && !res.destroyed) json(res, { error: error instanceof Error ? error.message : String(error) },
-        error instanceof AgentBridgeError ? error.status : 400);
+      if (!res.headersSent && !res.destroyed) {
+        if (isMotionCloudError(error)) {
+          json(res, {
+            error: error.message,
+            ...(error.code ? { code: error.code } : {}),
+            ...(error.boundDevice ? { boundDevice: error.boundDevice } : {}),
+            ...(error.manageUrl ? { manageUrl: error.manageUrl } : {}),
+          }, error.status || 400);
+        } else {
+          json(res, { error: error instanceof Error ? error.message : String(error) },
+            error instanceof AgentBridgeError ? error.status : 400);
+        }
+      }
     }
   };
   return {

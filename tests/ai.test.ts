@@ -40,12 +40,32 @@ async function editor(t: TestContext, base?: string, library = 'http://127.0.0.1
   await writeFile(join(folder, 'media.json'), JSON.stringify(media));
   // Fixtures must never read a developer's saved Motion credential or live library.
   let stored: string | undefined;
+  const boundKey = 'xrm_' + 'z'.repeat(43);
   const cloud = motionCloud(undefined, {
     async read() { return stored; },
     async save(value) { stored = value; },
     async clear() { stored = undefined; },
-  }, async (_url, init) => new Headers(init?.headers).get('Authorization') === 'Bearer xrm_' + 'x'.repeat(43)
-    ? Response.json({packages: []}) : new Response(null, {status: 401}));
+  }, async (_url, init) => {
+    const headers = new Headers(init?.headers);
+    if (!headers.get('X-XRM-Device-Id')) return new Response(JSON.stringify({ code: 'DEVICE_ID_REQUIRED', error: '缺少设备标识' }), { status: 400 });
+    const auth = headers.get('Authorization');
+    if (auth === 'Bearer ' + boundKey) {
+      return Response.json({
+        code: 'KEY_BOUND_TO_OTHER_DEVICE',
+        error: '此 API Key 已绑定其他电脑（Studio-Mac），每个 Key 仅限 1 台电脑使用。',
+        boundDevice: { name: 'Studio-Mac', platform: 'darwin-arm64', boundAt: '2026-12-01T10:00:00.000Z' },
+        manageUrl: 'https://xroll.xyz/#connect',
+      }, { status: 403 });
+    }
+    return auth === 'Bearer xrm_' + 'x'.repeat(43)
+      ? Response.json({packages: []}) : new Response(null, {status: 401});
+  }, async () => ({
+    id: 'a'.repeat(64),
+    name: '中文剪辑主机',
+    platform: 'win32-x64',
+    fingerprint: 'aaaaaaaa',
+    appVersion: '0.1.0',
+  }));
   const api = localEditorApi({ XROLL_ANIMATION_LIBRARY_URL: library, ...(base ? {
     XROLL_AI_BASE_URL: base + '/v1', XROLL_AI_MODEL: 'fixture', XROLL_AI_API_KEY: 'fixture-key',
   } : {}) }, root, cloud);
@@ -803,14 +823,18 @@ test('agent bridge supports kit defaults, independent style and font selection, 
 });
 
 
-test('Motion connection verifies new credentials, never echoes keys and preserves a working connection on failure', async t => {
+test('Motion connection verifies new credentials, submits device headers, surfaces bind errors and preserves working connections', async t => {
   const origin = await editor(t);
   const url = origin + '/api/library/connection';
   const change = (key: string | null, from = origin) => fetch(url, {
     method: 'POST', headers: {origin: from, 'Content-Type':'application/json'}, body: JSON.stringify({key}),
   });
   const key = 'xrm_' + 'x'.repeat(43);
-  assert.equal((await (await fetch(url)).json()).connected, false);
+  const boundKey = 'xrm_' + 'z'.repeat(43);
+  const initial = await (await fetch(url)).json();
+  assert.equal(initial.connected, false);
+  assert.equal(initial.device.fingerprint, 'aaaaaaaa');
+  assert.equal(initial.device.name, '中文剪辑主机');
   assert.equal((await change(key, 'https://xroll.xyz')).status, 403);
   const ok = await change(key);
   assert.equal(ok.status, 200);
@@ -818,6 +842,12 @@ test('Motion connection verifies new credentials, never echoes keys and preserve
   const response = await ok.text();
   assert.ok(!response.includes(key));
   assert.equal(JSON.parse(response).connected, true);
+  const bindConflict = await change(boundKey);
+  assert.equal(bindConflict.status, 403);
+  const bindBody = await bindConflict.json();
+  assert.equal(bindBody.code, 'KEY_BOUND_TO_OTHER_DEVICE');
+  assert.equal(bindBody.boundDevice.name, 'Studio-Mac');
+  assert.equal(bindBody.manageUrl, 'https://xroll.xyz/#connect');
   assert.ok(!(await change('xrm_' + 'y'.repeat(43))).ok);
   assert.equal((await (await fetch(url)).json()).connected, true);
   assert.equal((await (await change(null)).json()).connected, false);

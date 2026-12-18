@@ -1,21 +1,80 @@
-import {createHash, verify} from 'node:crypto';
+import {execFile} from 'node:child_process';
+import {createHash, randomUUID, verify} from 'node:crypto';
+import {mkdir, readFile, rename, unlink, writeFile} from 'node:fs/promises';
+import {homedir, hostname} from 'node:os';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
 
+const execFileAsync = promisify(execFile);
 const origin = 'https://xroll.xyz';
 const publicKey = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAu5nVyEEHo5p8wxyaZ1wWcMEVQQXhpg2o7m+/B3i6CMs=\n-----END PUBLIC KEY-----';
 const maxBytes = 4 * 1024 * 1024;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+async function getCliDeviceHeaders() {
+  let machineId;
+  try {
+    if (process.platform === 'win32') {
+      const {stdout} = await execFileAsync('reg', [
+        'query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid',
+      ], {windowsHide: true, timeout: 3000});
+      machineId = stdout.match(/MachineGuid\s+REG_SZ\s+([^\r\n]+)/i)?.[1]?.trim();
+    } else if (process.platform === 'darwin') {
+      const {stdout} = await execFileAsync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], {timeout: 3000});
+      machineId = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1]?.trim();
+    } else {
+      for (const path of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+        const value = await readFile(path, 'utf8').catch(() => '');
+        if (value.trim()) { machineId = value.trim(); break; }
+      }
+    }
+  } catch {}
+  let id;
+  if (machineId) {
+    id = sha256(`xroll-device-v1:${process.platform}:${machineId.toLowerCase()}`);
+  } else {
+    const dir = process.platform === 'win32'
+      ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'X-Roll')
+      : join(homedir(), '.x-roll');
+    const file = join(dir, 'device-id');
+    let fallback = (await readFile(file, 'utf8').catch(() => '')).trim();
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(fallback)) {
+      fallback = randomUUID();
+      await mkdir(dir, {recursive: true});
+      const temp = join(dir, `device-id-${randomUUID()}`);
+      await writeFile(temp, fallback + '\n', {encoding: 'utf8', flag: 'wx'});
+      try { await rename(temp, file); } finally { await unlink(temp).catch(() => {}); }
+    }
+    id = sha256(`xroll-device-v1:fallback:${fallback}`);
+  }
+  const name = (hostname() || 'Unknown-PC').trim().slice(0, 64) || 'Unknown-PC';
+  return {
+    'X-XRM-Device-Id': id,
+    'X-XRM-Device-Name': encodeURIComponent(name),
+    'X-XRM-Device-Platform': `${process.platform}-${process.arch}`.slice(0, 40),
+    'X-XRM-App-Version': '0.1.0',
+  };
+}
+
 export async function queryMotion(command, args) {
   const token = process.env.XROLL_MOTION_KEY;
   if (!token) throw new Error('请通过环境变量 XROLL_MOTION_KEY 提供分发密钥。');
+  const deviceHeaders = await getCliDeviceHeaders();
   async function request(path, method = 'GET') {
     const response = await fetch(origin + path, {
-      method, headers: {Authorization: 'Bearer ' + token}, redirect: 'error',
+      method, headers: {Authorization: 'Bearer ' + token, ...deviceHeaders}, redirect: 'error',
       signal: AbortSignal.timeout(15000),
     });
     if (response.status === 401) throw new Error('X-Roll Motion Key 无效或已撤销。');
-    if (response.status === 403) throw new Error('账号没有该版本的下载权益。');
-    if (!response.ok) throw new Error('X-Roll Motion 返回 HTTP ' + response.status);
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      if (body?.error) {
+        const extra = body.manageUrl ? `（前往官网解绑/换绑：${body.manageUrl}）` : '';
+        throw new Error(body.error + extra);
+      }
+      if (response.status === 403) throw new Error('账号没有该版本的下载权益。');
+      throw new Error('X-Roll Motion 返回 HTTP ' + response.status);
+    }
     return response.json();
   }
   const {packages = [], assets = [], kits = [], categories = []} = await request('/v1/me/catalog');

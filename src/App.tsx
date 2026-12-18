@@ -762,7 +762,11 @@ export function App() {
                   onChange={e => setLibraryUseTheme(e.target.checked)}/>跟随项目主题</label>
               </div>}
             </div>
-            {templateSource === 'library' && <MotionConnection cloudError={libraryCatalog?.cloudError}
+            {templateSource === 'library' && <MotionConnection
+              cloudError={libraryCatalog?.cloudError}
+              cloudErrorCode={libraryCatalog?.cloudErrorCode}
+              cloudBoundDevice={libraryCatalog?.cloudBoundDevice}
+              cloudManageUrl={libraryCatalog?.cloudManageUrl}
               onRefresh={online => {
                 setLibraryCatalog(undefined);
                 setSample(undefined);
