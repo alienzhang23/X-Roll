@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256">
+  <title>X-Roll</title>
+  <defs>
+    <linearGradient id="lime" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#e1ff9e"/>
+      <stop offset="1" stop-color="#a2eb47"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="17" fill="url(#lime)"/>
+  <path fill="#15200e" d="M10 14h13l7 10 8-10h13L37 32l12 18H36l-7-10-8 10H8l15-18Z"/>
+  <path fill="#15200e" d="M44 26q0-2 2-1l10 6q2 1 0 2l-10 6q-2 1-2-1Z"/>
+</svg>

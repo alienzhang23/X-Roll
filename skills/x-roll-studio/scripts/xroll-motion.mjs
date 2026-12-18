@@ -1,0 +1,60 @@
+import {createHash, verify} from 'node:crypto';
+
+const origin = 'https://xroll.xyz';
+const publicKey = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAu5nVyEEHo5p8wxyaZ1wWcMEVQQXhpg2o7m+/B3i6CMs=\n-----END PUBLIC KEY-----';
+const maxBytes = 4 * 1024 * 1024;
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+export async function queryMotion(command, args) {
+  const token = process.env.XROLL_MOTION_KEY;
+  if (!token) throw new Error('请通过环境变量 XROLL_MOTION_KEY 提供分发密钥。');
+  async function request(path, method = 'GET') {
+    const response = await fetch(origin + path, {
+      method, headers: {Authorization: 'Bearer ' + token}, redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (response.status === 401) throw new Error('X-Roll Motion Key 无效或已撤销。');
+    if (response.status === 403) throw new Error('账号没有该版本的下载权益。');
+    if (!response.ok) throw new Error('X-Roll Motion 返回 HTTP ' + response.status);
+    return response.json();
+  }
+  const {packages, kits = [], categories = []} = await request('/v1/me/catalog');
+  if (command === 'motion-catalog' && !args.length) {
+    return {categories, kits, packages: packages.map(({id, version, name, category, tags, formats, parameterSchema}) => ({
+      id, version, name, category, tags, formats, parameterSchema,
+    }))};
+  }
+  const [id, version] = args;
+  if (command !== 'motion-test' || args.length !== 2 ||
+      !/^[a-z][a-z0-9-]{1,63}$/.test(id) || !/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(version)) {
+    throw new Error('用法为 motion-catalog 或 motion-test <模板 ID> <版本>。');
+  }
+  const item = packages.find(entry => entry.id === id && entry.version === version);
+  if (!item) throw new Error('已授权目录中没有该版本。');
+  const link = await request('/v1/packages/' + id + '/versions/' + version + '/download', 'POST');
+  const url = new URL(link.url);
+  if (url.origin !== origin || url.username || url.password || !/^\/files\/[a-f0-9]{64}$/.test(url.pathname) ||
+      !Number.isSafeInteger(link.size) || link.size <= 0 || link.size > maxBytes ||
+      link.size !== item.size || link.sha256 !== item.sha256 || link.signature !== item.signature) {
+    throw new Error('模板下载凭据与已授权目录不一致。');
+  }
+  const response = await fetch(url, {redirect: 'error', signal: AbortSignal.timeout(30000)});
+  if (!response.ok || !response.body) throw new Error('模板下载失败。');
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > link.size) throw new Error('模板包超过声明大小。');
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks);
+  if (size !== link.size || sha256(bytes) !== link.sha256) throw new Error('模板包完整性校验失败。');
+  const {payload, signature} = JSON.parse(bytes);
+  if (typeof payload !== 'string' || signature !== link.signature ||
+      !verify(null, Buffer.from(payload), publicKey, Buffer.from(signature, 'base64'))) {
+    throw new Error('模板包的 Ed25519 签名无效。');
+  }
+  const {manifest} = JSON.parse(payload);
+  if (manifest.id !== id || manifest.version !== version) throw new Error('模板包版本不匹配。');
+  return {id, version, name: item.name, bytes: size, sha256: link.sha256, signatureVerified: true};
+}

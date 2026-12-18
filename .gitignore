@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.x-roll/
+.cueroll/
+.env
+.env.*
+!.env.example
+
+# Local credentials, keys and transcription caches
+*.pem
+*.key
+*.p12
+*.pfx
+__pycache__/
+*.pyc
+.venv/
