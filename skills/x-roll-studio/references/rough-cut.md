@@ -34,9 +34,9 @@
 
 脚本执行完整解码与音视频流检查，复测约 -16 LUFS-I、真峰值 ≤ -1 dBTP，并对全片拼接点生成 `timeline.json` 的 `seams` 体检报告（核查接缝电平与实测停顿区间）。失败时处理原因后换目录重试。交付前复核开头、中间、结尾、全部 `seams` 异常点，并对成片做一次快速转写复查以防残留重说或吞字，同时听辨吞音、气口、同步，核对所选 Take、漏录和剪后定位。报告原片和成片时长、问题及跨 Take 两侧源时间和成片位置。无法听看时明确未验收项。交付可播放 MP4，勿仅交剪辑单。仅粗剪到此结束。
 
-## 4. 可选衔接
+## 4. 精剪审片与包装衔接
 
-进入 B-roll 阶段才制作画面字幕。校对剪后 transcript.json 的文字、断句和帧区间。长段按语义和实际发声拆成最多两行可读的短句，保留时间对齐，不把没说过的稿件内容补进去。仅调整内部定位时不要改 MP4。
+精剪审片和 B-roll 包装默认制作可编辑字幕。校对剪后 transcript.json 的文字、断句和帧区间。长段按语义和实际发声拆成最多两行可读的短句，保留时间对齐，不把没说过的稿件内容补进去。仅调整内部定位时不要改 MP4。
 
 默认根据语义在 OUTDIR/keywords.json 填写高亮词。键是 transcript.json 数组从 0 开始的序号，值是该句原文中一个连续短语。优先选核心观点、产品名、动作、关键数字。避免整句上色及每句强行标注。示例：
 
@@ -44,6 +44,11 @@
 
 null 表示这句不标。未指定的句子由脚本尝试识别数字和部分英文名称。已有原生标记的句子保持原样。脚本仅在工程内添加 {关键词}，高亮色跟随主题。检查至少一处有效重点。若用户明确要求 B-roll 也无字幕，省略选词，使用 --no-captions 并在后续提案中显式设置 captionStyle.enabled=false。
 
-    node scripts/xroll.mjs rough-cut project OUTDIR [--no-captions]
+    node scripts/xroll.mjs review OUTDIR [--no-captions] [--no-browser]
+    node scripts/xroll.mjs open-project FILE [--no-browser]
 
-命令向本机 X-Roll 服务导入粗剪，调用 /api/project 校验并生成 rough-cut.xroll.json。工程依赖该工作区的素材，画面字幕默认开启。脚本不会替换编辑器当前项目。打开该工程后用 sessions 和 project 核对字幕与高亮再提交动效。服务未启动时保留粗剪输出，后续只需执行 project。不要为单纯粗剪启动编辑器或调用付费库。
+review 启动或复用本机 X-Roll，调用 rough-cut project 导入视频并生成 OUTDIR/rough-cut.xroll.json，再执行 open-project。已有工程直接用第二条命令，避免重复上传。只做粗剪时不启动编辑器。明确不要字幕时用 --no-captions。
+
+独立安装的技能可在技能根目录的 local.json 设置 XROLL_HOME（X-Roll 源码根目录）、XROLL_ASR_PYTHON、XROLL_ASR_MODEL_DIR，同名环境变量优先。默认端口 5173，可用 XROLL_URL 指定其他本机 HTTP 地址。需要已安装依赖的 X-Roll。默认调用系统浏览器，Windows 和 macOS 使用系统自带命令，Linux 使用 xdg-open。浏览器操作须符合用户授权。--no-browser 只生成两分钟内有效的一次性本机链接，状态为 pending。
+
+POST /api/agent/open-project 直接接收工程 JSON，服务端校验工程和本地素材并返回 ticket。新页通过 /#open-project=<ticket> 载入，首帧可用并同步后返回 ready。用 project --session ID 核对字幕和视频时长。审片页独立暂存，提醒用户关闭前保存手动修改。超时或失败时报告具体原因及工程路径，修复后用 open-project 重试，不要重新剪辑。工程依赖原工作区素材。

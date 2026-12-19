@@ -3,15 +3,15 @@ import { request } from './api';
 import type { AgentAck, AgentCommand, AgentSync } from './agent';
 import type { Project } from './model';
 
-export function useAgentBridge(project: Project | undefined, apply: (command: AgentCommand) => Promise<string | void>) {
+export function useAgentBridge(project: Project | undefined, apply: (command: AgentCommand) => Promise<string | void>, session?: string) {
   const snapshot = useMemo(() => ({ project: project ?? null, revision: crypto.randomUUID() }), [project]);
   const current = useRef({ snapshot, apply });
   current.current = { snapshot, apply };
   useEffect(() => {
-    let id: string = crypto.randomUUID();
+    let id: string = session ?? crypto.randomUUID();
     try {
       const key = 'xroll.agent.session.v1';
-      id = sessionStorage.getItem(key) || id;
+      id = session ?? sessionStorage.getItem(key) ?? id;
       sessionStorage.setItem(key, id);
     } catch { /* The bridge still works when tab storage is unavailable. */ }
     const controller = new AbortController();
@@ -53,6 +53,6 @@ export function useAgentBridge(project: Project | undefined, apply: (command: Ag
 
     void sync();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, []);
+  }, [session]);
 }
 

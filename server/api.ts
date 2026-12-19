@@ -167,6 +167,7 @@ export function localEditorApi(env: Record<string, string | undefined> = process
   cloud = motionCloud(env.XROLL_MOTION_KEY ?? process.env.XROLL_MOTION_KEY)): Plugin {
   const ai = configureAi(env);
   const agent = agentBridge();
+  const openings = new Map<string, Project>();
   const speech = localSpeech(root, { ...process.env, ...env });
   const jobs = new Map<string, { job: ExportJob; child: ChildProcess; cancelled: boolean }>();
   const directory = (id: string) => resolve(root, 'assets', id);
@@ -298,6 +299,17 @@ export function localEditorApi(env: Record<string, string | undefined> = process
         return json(res, { error: '本机智能体连接已禁用。' }, 403);
       }
       if (route === 'agent' && extra === undefined) {
+        if (key === 'open-project') {
+          res.setHeader('Cache-Control', 'no-store');
+          if (req.method === 'GET') return json(res, { openProject: 1 });
+          if (req.method === 'POST' && url.searchParams.has('ticket')) {
+            const ticket = url.searchParams.get('ticket')!;
+            const project = openings.get(ticket);
+            if (!project) return json(res, { error: '打开链接已使用或过期，请重新执行 open-project。' }, 410);
+            openings.delete(ticket);
+            return json(res, project);
+          }
+        }
         const sessionId = url.searchParams.get('session') ?? undefined;
         if (key === 'sessions' && req.method === 'GET') return json(res, { sessions: agent.list() });
         if (key === 'templates' && req.method === 'GET') {
@@ -588,7 +600,8 @@ export function localEditorApi(env: Record<string, string | undefined> = process
           throw error;
         }
       }
-      if (route === 'project' && !key && req.method === 'POST') {
+      const opening = url.pathname === '/api/agent/open-project';
+      if ((opening || (route === 'project' && !key)) && req.method === 'POST') {
         const input = JSON.parse((await body(req, 8 * 1024 ** 2)).toString()) as Project;
         if (!assetId(input?.media?.id)) throw new Error('原片引用无效。');
         let media: Media;
@@ -599,6 +612,14 @@ export function localEditorApi(env: Record<string, string | undefined> = process
         for (const card of project.cards) {
           for (const imageId of cardImageIds(card)) await stat(resolve(directory(imageId), 'image.png'));
           if (card.sound && !isSoundPreset(card.sound.id)) await stat(resolve(directory(card.sound.id), 'sound.json'));
+        }
+        if (opening) {
+          await stat(previewInputFor(media).file);
+          if (openings.size >= 8) throw new AgentBridgeError('待打开工程过多，请稍后重试。', 429);
+          const ticket = randomUUID();
+          openings.set(ticket, project);
+          setTimeout(() => openings.delete(ticket), 120000).unref();
+          return json(res, { ticket });
         }
         return json(res, project);
       }

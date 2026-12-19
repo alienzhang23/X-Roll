@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
+import { ensureEditor, openProject } from './open-project.mjs';
 import { readFile, stat } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +12,8 @@ const help = `X-Roll editor agent CLI
   rough-cut analyze VIDEO WORKDIR [--model DIR] [--language zh]
   rough-cut render PLAN OUTDIR
   rough-cut project OUTDIR [--no-captions]
+  review OUTDIR [--no-captions] [--no-browser]
+  open-project FILE [--no-browser]
   sessions
   upload image|video FILE
   render-library FILE
@@ -48,16 +51,37 @@ async function contents(path) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function roughCut(args, quiet = false) {
+  const python = process.env.XROLL_ASR_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const script = fileURLToPath(new URL('./rough_cut.py', import.meta.url));
+  const child = spawnSync(python, ['-X', 'utf8', script, ...args],
+    { stdio: quiet ? ['ignore', 'ignore', 'inherit'] : 'inherit' });
+  if (child.error) throw new Error(`请设置 XROLL_ASR_PYTHON 指向 Python 解释器。 ${child.error.message}`);
+  return child.status ?? 1;
+}
+
 async function main() {
+  if (['rough-cut', 'review', 'open-project'].includes(process.argv[2])) {
+    const config = new URL('../local.json', import.meta.url);
+    const raw = await readFile(config, 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return '{}';
+    });
+    const local = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    for (const key of ['XROLL_HOME', 'XROLL_ASR_PYTHON', 'XROLL_ASR_MODEL_DIR']) {
+      if (local[key]) process.env[key] ??= local[key];
+    }
+  }
   if (process.argv[2] === 'rough-cut') {
-    const python = process.env.XROLL_ASR_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-    const script = fileURLToPath(new URL('./rough_cut.py', import.meta.url));
-    const child = spawnSync(python, ['-X', 'utf8', script, ...process.argv.slice(3)], {stdio:'inherit'});
-    if (child.error) throw new Error(`请设置 XROLL_ASR_PYTHON 指向 Python 解释器。 ${child.error.message}`);
-    process.exitCode = child.status ?? 1;
+    process.exitCode = roughCut(process.argv.slice(3));
     return;
   }
-  const { command, args, flags } = argumentsFor(process.argv.slice(2));
+  const input = process.argv.slice(2);
+  const opening = ['review', 'open-project'].includes(input[0]);
+  const browser = !input.includes('--no-browser');
+  const captions = !input.includes('--no-captions');
+  const { command, args, flags } = argumentsFor(opening ? input.filter(arg =>
+    arg !== '--no-browser' && !(input[0] === 'review' && arg === '--no-captions')) : input);
   if (!command || command === '--help' || command === 'help') { console.log(help); return; }
   if (command === 'motion-catalog' || command === 'motion-test') return queryMotion(command, args);
   const base = new URL(process.env.XROLL_URL || process.env.CUEROLL_URL || 'http://127.0.0.1:5173');
@@ -105,6 +129,21 @@ async function main() {
     return data;
   }
 
+  if (opening) {
+    if (args.length !== 1 || Object.keys(flags).length) throw new Error(help);
+    const review = command === 'review';
+    const file = review ? join(args[0], 'rough-cut.xroll.json') : args[0];
+    if (review) {
+      await stat(join(args[0], 'rough-cut.mp4'));
+      await ensureEditor(base);
+      if (roughCut(['project', args[0], ...(captions ? [] : ['--no-captions'])], true)) {
+        throw new Error('工程生成失败。已有工程请用 open-project。');
+      }
+    }
+    const project = JSON.parse((await contents(file)).replace(/^\uFEFF/, ''));
+    if (!review) await ensureEditor(base);
+    return { file, ...await openProject(base, call, project, browser) };
+  }
   if (command === 'render-library' && args.length === 1) {
     const input = JSON.parse((await contents(args[0])).replace(/^\uFEFF/, ''));
     const result = await call('/api/library/preview', { full: 1 }, input, 550000);

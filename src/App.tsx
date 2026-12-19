@@ -33,15 +33,19 @@ const templateIcons = {
 };
 const done = (job?: ExportJob) => !job || ['done', 'cancelled', 'error'].includes(job.stage);
 
-function restored(): History {
+function restored(review: boolean): History {
   try {
-    const saved = localStorage.getItem(storageKey) ?? localStorage.getItem(legacyStorageKey);
+    const saved = review ? sessionStorage.getItem(storageKey) :
+      localStorage.getItem(storageKey) ?? localStorage.getItem(legacyStorageKey);
     return saved ? { ...blank, current: JSON.parse(saved) } : blank;
   } catch { return blank; }
 }
 
-export function App() {
-  const [history, setHistory] = useState<History>(restored);
+export function App({ review = false, initialProject, session }: {
+  review?: boolean; initialProject?: Project; session?: string;
+}) {
+  const [history, setHistory] = useState<History>(() =>
+    initialProject ? { ...blank, current: initialProject } : restored(review));
   const project = history.current;
   const [frame, setFrame] = useState(0);
   const [captionId, setCaptionId] = useState<string>();
@@ -88,6 +92,15 @@ export function App() {
   const lastSoundFrame = useRef(-1);
   const seekTarget = useRef<number>(undefined);
   const mediaId = project?.media.id;
+  const [ready, setReady] = useState(!initialProject);
+  useEffect(() => {
+    const player = video.current;
+    if (ready || !player) return;
+    const loaded = () => setReady(true);
+    if (player.readyState >= 2) loaded();
+    else player.addEventListener('loadeddata', loaded);
+    return () => player.removeEventListener('loadeddata', loaded);
+  }, [mediaId, ready]);
   const selectedKit = libraryCatalog?.kits?.find(k => k.id + '@' + k.version === kitFilter);
   const kitRef = useMemo(() => selectedKit ? { id: selectedKit.id, version: selectedKit.version } : undefined, [selectedKit]);
   const libraryItems = libraryCatalog?.templates ?? [];
@@ -155,9 +168,9 @@ export function App() {
 
   useEffect(() => {
     if (!project) return;
-    try { localStorage.setItem(storageKey, JSON.stringify(project)); setSaved(true); }
+    try { (review ? sessionStorage : localStorage).setItem(storageKey, JSON.stringify(project)); setSaved(true); }
     catch { setSaved(false); }
-  }, [project]);
+  }, [project, review]);
 
   const commit = useCallback((update: (project: Project) => Project) => {
     setHistory(state => {
@@ -629,7 +642,7 @@ export function App() {
     return () => { mounted = false; clearInterval(poll); };
   }, [jobId, running]);
 
-  useAgentBridge(project, async command => {
+  useAgentBridge(ready ? project : undefined, async command => {
     if (busy || !project) throw new Error('编辑器正在导入素材，或当前没有打开项目。');
     if (command.kind === 'draft') {
       setAiResult(previous => ({
@@ -654,14 +667,14 @@ export function App() {
     const exportId = await beginExport();
     if (!exportId) throw new Error('导出未启动，请查看编辑器提示。');
     return exportId;
-  });
+  }, session);
 
   return <div className="app">
     <header className="top">
       <div className="brand"><img className="brand-mark" src="/x-roll.svg" alt=""/><div>X-<span>Roll</span></div></div>
       <span className="header-divider"/>
       <div className="project-title"><strong>{project?.media.name ?? '未命名项目'}</strong>
-        <span><i/>{project ? saved ? '已本地保存' : '请保存项目文件' : '本地编辑工作台'}</span></div>
+        <span><i/>{project ? saved ? review ? '仅本页暂存，关闭前请保存' : '已本地保存' : '请保存项目文件' : '本地编辑工作台'}</span></div>
       <div className="spacer"/>
       <button className="button header-secondary" disabled={busy} onClick={() => mediaPicker.current?.click()}><Upload size={15}/>导入视频</button>
       <button className="button project-action" title="从电脑打开已有项目文件" aria-label="打开项目" disabled={busy} onClick={() => projectPicker.current?.click()}><FolderOpen size={16} aria-hidden="true"/>打开<span>项目</span></button>
