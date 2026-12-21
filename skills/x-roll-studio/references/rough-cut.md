@@ -47,7 +47,7 @@ null 表示这句不标。未指定的句子由脚本尝试识别数字和部分
     node scripts/xroll.mjs review OUTDIR [--no-captions] [--no-browser]
     node scripts/xroll.mjs open-project FILE [--no-browser]
 
-review 启动或复用本机 X-Roll，调用 rough-cut project 导入视频并生成 OUTDIR/rough-cut.xroll.json，再执行 open-project。已有工程直接用第二条命令，避免重复上传。只做粗剪时不启动编辑器。明确不要字幕时用 --no-captions。
+review 启动或复用本机 X-Roll，调用 rough-cut project 校验原片和粗剪成片，将完整原片导入本机编辑器，自动按 timeline.json 的保留区间和 transcript.json 的剪后帧号生成可分段修剪的 OUTDIR/rough-cut.xroll.json，再执行 open-project。原片缺失或改变时先恢复原片，不能用 rough-cut.mp4 代替。工程使用原片帧率，审片时按工程帧率核对时间。已有工程直接用第二条命令，避免重复上传。只做粗剪时不启动编辑器。明确不要字幕时用 --no-captions。
 
 独立安装的技能可在技能根目录的 local.json 设置 XROLL_HOME（X-Roll 源码根目录）、XROLL_ASR_PYTHON、XROLL_ASR_MODEL_DIR，同名环境变量优先。默认端口 5173，可用 XROLL_URL 指定其他本机 HTTP 地址。需要已安装依赖的 X-Roll。默认调用系统浏览器，Windows 和 macOS 使用系统自带命令，Linux 使用 xdg-open。浏览器操作须符合用户授权。--no-browser 只生成两分钟内有效的一次性本机链接，状态为 pending。
 

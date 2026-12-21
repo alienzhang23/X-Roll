@@ -1,12 +1,15 @@
 import { Timeline as Editor, type TimelineState } from '@xzdarcy/react-timeline-editor';
 import '@xzdarcy/react-timeline-editor/dist/react-timeline-editor.css';
-import { AudioLines, ClipboardCopy, LockKeyhole, Magnet, Minus, Plus, Redo2, RotateCcw, Scissors, Trash2, Undo2 } from 'lucide-react';
+import { AudioLines, ClipboardCopy, Magnet, Minus, Plus, Redo2, RotateCcw, Scissors, Trash2, Undo2 } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { createPortal } from 'react-dom';
 import { clamp, frames, move, seconds, snap, timeLabel, trim, type Card, type Project, type Template } from './model';
 import { isTemplate, templates } from './templates/catalog';
 
+import { segments, type Edit } from './source';
+
 type Controls = {
+  modifySource: (id: string, edit: Edit) => void;
   project?: Project; pendingIds?: ReadonlySet<string>; frame: number; activeId?: string; activeTrack: number;
   selectTrack: (track: number) => void; draggingTemplate?: Template;
   seek: (frame: number) => void; select: (id: string, locate?: boolean) => void; change: (card: Card) => void;
@@ -24,7 +27,7 @@ const Waveform = memo(function Waveform({ points }: { points: number[] }) {
   </svg>;
 });
 
-export function Timeline({ project, pendingIds, frame, activeId, activeTrack, selectTrack, draggingTemplate,
+export function Timeline({ modifySource, project, pendingIds, frame, activeId, activeTrack, selectTrack, draggingTemplate,
   seek, select, change, add, addTrack, removeTrack, canAddTrack, canRemoveTrack,
   split, copy, remove, undo, redo, canUndo, canRedo, canSplit, selected }: Controls) {
   const timelineRef = useRef<HTMLElement>(null);
@@ -63,6 +66,9 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
   const basePixelsRef = useRef(basePixels);
   basePixelsRef.current = basePixels;
 
+  const clips = useMemo(() => new Map(project ? segments(project).map(s => [s.id, s]) : []), [project]);
+  const chosen = clips.get(activeId ?? '');
+  const [drag, setDrag] = useState<{ x: number; type: 'left' | 'right'; id: string }>();
   const data = useMemo<ComponentProps<typeof Editor>['editorData']>(() => [
     ...trackOrder.map(track => ({
       id: String(track), actions: (project?.cards ?? []).filter(card => card.track === track).map(card => ({
@@ -70,8 +76,8 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
         id: card.id, effectId: card.template, start: seconds(card.start, rate), end: seconds(card.end, rate),
       })),
     })),
-    { id: 'source', actions: project ? [{ id: 'wave', effectId: 'source', start: 0, end: duration,
-      movable: false, flexible: false }] : [] },
+    { id: 'source', actions: Array.from(clips.values(), s => ({ id: s.id, effectId: 'source',
+      start: seconds(s.start, rate), end: seconds(s.end, rate), movable: false, flexible: false })) },
   // A drag mutates the library's copy of a row. Rebuild it after every completed gesture.
   ], [duration, project, pendingIds, rate, revision, trackOrder]);
   const effects = useMemo(() => Object.fromEntries([...Object.keys(templates), 'source']
@@ -220,6 +226,7 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
     const limit = project.media.frames;
     return [
       frame, 0, limit,
+      ...(project.segments?.map(s => s.start) ?? []),
       ...project.subtitles.flatMap(s => [s.start, s.end]),
       ...project.cards.filter(other => other.id !== excludeCardId).flatMap(other => [other.start, other.end]),
     ];
@@ -287,10 +294,29 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
       <button className="button small" type="button" title="移除顶部空轨道" disabled={!canRemoveTrack} onClick={removeTrack}>- 轨道</button>
       {button('拆分 · S', Scissors, () => split(), !canSplit)}
       {button('复制 · Ctrl+D', ClipboardCopy, () => copy(), !selected)}
-      {button('删除 · Delete', Trash2, () => remove(), !selected)}
+      {button('删除 · Delete', Trash2, () => remove(), chosen ? clips.size === 1 : !selected)}
       <span className="toolbar-divider"/>
       {button('撤销 · Ctrl+Z', Undo2, undo, !canUndo)}
       {button('重做 · Ctrl+Shift+Z', Redo2, redo, !canRedo)}
+      {chosen && <div className="source-settings">
+        <label>片段<select aria-label="片段速度" value={chosen.speed}
+          onChange={e => modifySource(chosen.id, { type: 'speed', value: Number(e.target.value), all: false })}>
+          {Array.from(new Set([.5,.75,1,1.1,1.2,1.25,1.5,1.75,2,chosen.speed])).sort((a,b) => a-b)
+            .map(n => <option key={n} value={n}>{n}×</option>)}
+        </select></label>
+        <button className="button small" title="将当前倍速应用到全部原片片段"
+          onClick={() => modifySource(chosen.id, { type: 'speed', value: chosen.speed, all: true })}>全片同速</button>
+        <label>音量<input aria-label="片段音量百分比" type="number" min={0} max={100}
+          key={chosen.id + ':' + chosen.volume} defaultValue={Math.round(chosen.volume * 100)}
+          onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+          onBlur={e => {
+            const n = clamp(Math.round(Number(e.target.value)), 0, 100);
+            e.target.value = String(n);
+            if (n !== Math.round(chosen.volume * 100)) modifySource(chosen.id, { type: 'volume', value: n / 100 });
+          }}/> %</label>
+        <button className="button small" aria-pressed={chosen.muted}
+          onClick={() => modifySource(chosen.id, { type: 'mute' })}>{chosen.muted ? '取消静音' : '静音'}</button>
+      </div>}
       <div className="spacer"/>
       <button className={`icon ${enabled ? 'toggled' : ''}`} title="吸附 · 按住 Alt 暂时关闭"
         aria-label="时间轴吸附" aria-pressed={enabled} onClick={() => setEnabled(!enabled)}><Magnet size={16}/></button>
@@ -313,7 +339,7 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
             <i/>{project?.tracks[track] ?? `B-roll ${track + 1}`}
           </button>;
         })}
-        <span><AudioLines size={13}/>原片<LockKeyhole className="track-lock" size={12}/></span></div>
+        <span><AudioLines size={13}/>原片</span></div>
       <div ref={area} className="editor-area"
         onDragOver={e => {
           if (!project) return;
@@ -354,11 +380,11 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
           onClickRow={(_, data) => setTime(data.time)}
           onClickAction={event => event.stopPropagation()}
           onClickActionOnly={(_, { action, time }) => {
-            if (action.id !== 'wave') select(action.id, false);
+            select(action.id, false);
             setTime(time);
           }}
           onContextMenuAction={(event, { action }) => {
-            if (action.id === 'wave') {
+            if (clips.has(action.id)) {
               setContextMenu(undefined);
               return;
             }
@@ -388,8 +414,34 @@ export function Timeline({ project, pendingIds, frame, activeId, activeTrack, se
           onActionResizeEnd={({ action, start, end, dir }) => finish(action.id, start, end, dir)}
           getScaleRender={value => <span>{tick < 1 ? timeLabel(value).slice(0, -1) : timeLabel(value).slice(0, 5)}</span>}
           getActionRender={action => {
-            if (action.id === 'wave') return <div className="source-clip"><Waveform points={project?.media.waveform ?? []}/>
-              <span>{project?.media.name}</span></div>;
+            const s = clips.get(action.id);
+            if (s && project) {
+              const wave = project.media.waveform;
+              const scale = wave.length / seconds(project.originalFrames ?? project.media.frames, rate);
+              return <div className={'source-clip' + (chosen === s ? ' selected' : '')}
+                title={`${project.media.name} · ${s.from.toFixed(3)}–${s.to.toFixed(3)} 秒 · 拖动两端调整切点`}>
+                <Waveform points={wave.slice(Math.floor(s.from * scale), Math.ceil(s.to * scale))}/>
+                <span>{s.speed}× · {s.muted ? '静音' : project.media.name}</span>
+                {(['left','right'] as const).map(type => <i key={type} className={'source-edge ' + type}
+                  onClick={e => e.stopPropagation()} onMouseDown={e => e.stopPropagation()}
+                  onPointerDown={e => {
+                    e.stopPropagation();
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    select(s.id, false);
+                    setDrag({ x: e.clientX, type, id: s.id });
+                  }}
+                  onPointerMove={e => {
+                    if (drag?.id === s.id && drag.type === type)
+                      setGuide(clamp((type === 'left' ? s.start : s.end) + frames((e.clientX - drag.x) / pixels, rate), 0, project.media.frames));
+                  }}
+                  onPointerCancel={() => { setDrag(undefined); setGuide(undefined); }}
+                  onPointerUp={e => {
+                    if (drag?.id !== s.id || drag.type !== type) return;
+                    modifySource(s.id, { type, delta: frames((e.clientX - drag.x) / pixels, rate) });
+                    setDrag(undefined); setGuide(undefined);
+                  }}/>)}
+              </div>;
+            }
             const card = project?.cards.find(card => card.id === action.id);
             const group = card && templates[card.template].group;
             return <div className={`clip clip-${action.effectId} clip-group-${group ?? 'basic'} ${activeId === action.id ? 'selected' : ''}`}>

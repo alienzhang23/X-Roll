@@ -1,13 +1,11 @@
-import { createWriteStream, existsSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { Readable } from 'node:stream';
-import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { pipeline } from 'node:stream/promises';
 import {
   isLibraryClip, isLibraryRef, libraryFormat,
-  type LibraryStyle, type LibraryFont, type LibraryBackground, type LibraryCatalog, type LibraryClip, type LibraryKit, type LibraryRef, type LibraryTemplate,
+  type LibraryBackground, type LibraryCatalog, type LibraryClip, type LibraryRef, type LibraryTemplate,
 } from '../src/animation-library';
 import { newCard, seconds, type Card, type Project, type Subtitle } from '../src/model';
 import { luminance } from '../src/surface';
@@ -16,9 +14,9 @@ import { libraryTemplateLabels } from '../src/templates/library-labels';
 import type { TemplateValues } from '../src/templates/types';
 import { resolveFontStack, resolveTheme, type ProjectTheme } from '../src/theme';
 import { inspectMedia } from './media';
-import { isMotionCloudError, type motionCloud } from './xroll-motion-cloud';
+import type { MotionSource } from './motion-renderer';
+import { isMotionCloudError } from './xroll-motion-cloud';
 
-const unavailable = '素材库服务未连接。请启动 Animation Library 后刷新目录。';
 const mediaPath = /^\/media\/[a-f\d]{64}\.(?:mp4|mov|webm)$/;
 const assetUuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const relativeMediaRef = /^\/api\/(?:image|video)\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
@@ -74,168 +72,28 @@ export function nativeTemplateCatalog() {
   })));
 }
 
-export function animationLibrary(address: string | undefined, assetDirectory: (id: string) => string, cloud?: ReturnType<typeof motionCloud>) {
-  const configured = (address?.trim() || 'http://127.0.0.1:4786').replace(/\/$/, '');
-  const origin = /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(configured) ? configured : undefined;
-  async function call(path: string, init?: RequestInit, timeout = 4000) {
-    if (!origin) throw new Error('XROLL_ANIMATION_LIBRARY_URL 必须是本机 127.0.0.1 HTTP 地址。');
-    const signal = init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout);
-    const response = await fetch(origin + path, { ...init, redirect: 'error', signal }).catch((error: unknown) => {
-      init?.signal?.throwIfAborted();
-      if (error instanceof Error && error.name === 'TimeoutError') {
-        throw new Error('素材库渲染超时，请缩短片段时长或重试。');
-      }
-      throw new Error(unavailable);
-    });
-    if (!response.ok) {
-      const message = (await response.json().catch(() => null))?.error;
-      throw new Error(typeof message === 'string' ? message : `素材库返回 HTTP ${response.status}。`);
-    }
-    return response;
-  }
-
-  async function localCatalog(signal?: AbortSignal): Promise<LibraryCatalog> {
-    try {
-      const [assetsResponse, kitsResponse] = await Promise.all([
-        call('/api/assets', { signal }),
-        call('/api/kits', { signal }).catch(() => null),
-      ]);
-      const data = await assetsResponse.json() as (
-        | (LibraryTemplate & { kind: 'template' }) | (LibraryBackground & { kind: 'background' })
-        | (LibraryStyle & { kind: 'style' }) | (LibraryFont & { kind: 'font' })
-      )[];
-      if (!Array.isArray(data)) throw new Error('素材库目录格式无效。');
-      const fonts = data.filter((entry): entry is LibraryFont & { kind: 'font' } =>
-        entry?.kind === 'font' && isLibraryRef(entry) && typeof entry.source?.family === 'string')
-        .map(({ id, version, name, description, source }) => ({ id, version, name, description, source: { family: source.family } }));
-      const styles = data.filter((entry): entry is LibraryStyle & { kind: 'style' } =>
-        entry?.kind === 'style' && isLibraryRef(entry) && Array.isArray(entry.source?.bindings))
-        .map(({ id, version, name, description, source: { bindings, font, background } }) =>
-          ({ id, version, name, description, source: { bindings, font, background } }));
-      const templates = data.filter((entry): entry is LibraryTemplate & { kind: 'template' } =>
-        entry?.kind === 'template' && isLibraryRef(entry)).map(entry => {
-        const { id, version, name, category, tags, description, usage, source } = entry;
-        const { formats, durationInFrames, parameterSchema } = source;
-        return { id, version, name, category, tags, description, usage, source: { binding: source.binding, formats, durationInFrames, parameterSchema } };
-      });
-      const backgrounds = data.filter((entry): entry is LibraryBackground & { kind: 'background' } =>
-        entry?.kind === 'background' && isLibraryRef(entry)).map(entry => {
-        const { id, version, name, category, tags, description, usage, source } = entry;
-        return {
-          id, version, name, category, tags, description, usage,
-          source: {
-            type: source.type,
-            ...(source.durationInFrames !== undefined ? { durationInFrames: source.durationInFrames } : {}),
-            ...(source.parameterSchema ? { parameterSchema: source.parameterSchema } : {}),
-          },
-        };
-      });
-      let kits: LibraryKit[] = [];
-      if (kitsResponse) {
-        const rawKits = await kitsResponse.json().catch(() => null);
-        if (Array.isArray(rawKits)) {
-          kits = rawKits
-            .filter(entry => entry && typeof entry === 'object' && isLibraryRef(entry) && isLibraryRef((entry as { style?: unknown }).style))
-            .map(raw => {
-              const entry = raw as LibraryKit & {
-                styleAsset?: { name?: string };
-                fontAsset?: { name?: string };
-                backgroundAsset?: { name?: string };
-                altStyleAssets?: { name?: string }[];
-                recommendedBackgroundAssets?: { name?: string }[];
-              };
-              const altStyleNames = entry.altStyleNames ?? entry.altStyleAssets?.map(item => item.name).filter((v): v is string => Boolean(v));
-              const recommendedBackgroundNames = entry.recommendedBackgroundNames ??
-                entry.recommendedBackgroundAssets?.map(item => item.name).filter((v): v is string => Boolean(v));
-              return {
-                id: entry.id,
-                version: entry.version,
-                name: entry.name,
-                tone: entry.tone,
-                summary: entry.summary,
-                bestFor: Array.isArray(entry.bestFor) ? entry.bestFor : [],
-                energy: entry.energy,
-                style: entry.style,
-                ...(entry.styleName ?? entry.styleAsset?.name ? { styleName: entry.styleName ?? entry.styleAsset?.name } : {}),
-                ...(entry.font ? { font: entry.font } : {}),
-                ...(entry.fontName ?? entry.fontAsset?.name ? { fontName: entry.fontName ?? entry.fontAsset?.name } : {}),
-                ...(entry.background ? { background: entry.background } : {}),
-                ...(entry.backgroundName ?? entry.backgroundAsset?.name ? { backgroundName: entry.backgroundName ?? entry.backgroundAsset?.name } : {}),
-                ...(entry.altStyles?.length ? { altStyles: entry.altStyles } : {}),
-                ...(altStyleNames?.length ? { altStyleNames } : {}),
-                ...(entry.recommendedBackgrounds?.length ? { recommendedBackgrounds: entry.recommendedBackgrounds } : {}),
-                ...(recommendedBackgroundNames?.length ? { recommendedBackgroundNames } : {}),
-                templates: Array.isArray(entry.templates) ? entry.templates.filter(isLibraryRef) : [],
-                allowBorrowing: entry.allowBorrowing !== false,
-                adaptBorrowedStyle: entry.adaptBorrowedStyle !== false,
-              };
-            });
-        }
-      }
-      return { templates, backgrounds, kits, styles, fonts };
-    } catch (error) {
-      signal?.throwIfAborted();
-      return { templates: [], backgrounds: [], kits: [], error: error instanceof Error ? error.message : unavailable };
-    }
-  }
-
+export function animationLibrary(assetDirectory: (id: string) => string, source: MotionSource) {
+  const previews = new Map<string, string>();
   async function catalog(signal?: AbortSignal, refresh = false): Promise<LibraryCatalog> {
-    const local = await localCatalog(signal);
-    if (!cloud) return local;
+    signal?.throwIfAborted();
     try {
-      const online = await cloud.directory(refresh);
+      const online = await source.directory(refresh);
       signal?.throwIfAborted();
-      const key = (r: LibraryRef) => r.id + '@' + r.version;
-      const templates = new Map(online.templates.map(t => [key(t), t]));
-      for (const item of [...local.templates].reverse()) templates.set(key(item), item);
-      const kits = new Map(online.kits.map(k => [key(k), k]));
-      for (const kit of [...local.kits ?? []].reverse()) {
-        const members = [...kits.get(key(kit))?.templates ?? [], ...kit.templates];
-        kits.set(key(kit), { ...kit, templates: [...new Map(members.map(t => [key(t), t])).values()] });
-      }
-      return { ...local, templates: [...templates.values()], kits: [...kits.values()], categories: online.categories };
+      return online;
     } catch (error) {
       signal?.throwIfAborted();
       if (isMotionCloudError(error)) {
         return {
-          ...local,
+          templates: [], error: error.message,
           cloudError: error.message,
           ...(error.code ? { cloudErrorCode: error.code } : {}),
           ...(error.boundDevice ? { cloudBoundDevice: error.boundDevice } : {}),
           ...(error.manageUrl ? { cloudManageUrl: error.manageUrl } : {}),
         };
       }
-      return { ...local, cloudError: error instanceof Error ? error.message : '无法同步线上目录。' };
+      const message = error instanceof Error ? error.message : '无法同步线上目录。';
+      return { templates: [], error: message, cloudError: message };
     }
-  }
-
-  const pendingInstalls = new Map<string, Promise<void>>();
-  async function ensureInstalled(ref: LibraryRef, signal?: AbortSignal) {
-    if (!cloud || !(await cloud.status().catch(() => null))?.connected) return;
-    const local = await localCatalog(signal);
-    if (local.error || local.templates.some(item => item.id === ref.id && item.version === ref.version)) return;
-    const key = ref.id + '@' + ref.version;
-    let install = pendingInstalls.get(key);
-    if (!install) {
-      install = (async () => {
-        const { enabled } = await (await call('/api/packages')).json();
-        if (!enabled) throw new Error('请启动配置了可信公钥的 X-Roll Motion 本地运行时。');
-        const bytes = await cloud.download(ref);
-        await call('/api/packages/install', {
-          method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: Uint8Array.from(bytes),
-        }, 240000);
-      })().finally(() => pendingInstalls.delete(key));
-      pendingInstalls.set(key, install);
-    }
-    if (!signal) return install;
-    signal.throwIfAborted();
-    let abort: () => void;
-    const aborted = new Promise<never>((_, reject) => {
-      abort = () => reject(signal.reason);
-      signal.addEventListener('abort', abort, { once: true });
-    });
-    try { await Promise.race([install, aborted]); }
-    finally { signal.removeEventListener('abort', abort!); }
   }
 
   async function render(input: unknown, full: boolean, signal?: AbortSignal) {
@@ -312,7 +170,6 @@ export function animationLibrary(address: string | undefined, assetDirectory: (i
       })) {
         throw new Error('素材库模板参数格式无效。');
       }
-      await ensureInstalled(targetTpl, signal);
       payload.template = targetTpl;
       if (options.font) payload.font = options.font;
       payload.params = params;
@@ -327,12 +184,10 @@ export function animationLibrary(address: string | undefined, assetDirectory: (i
     if (typeof fps === 'number' && Number.isInteger(fps) && fps >= 1 && fps <= 120) payload.fps = fps;
     if (typeof transparent === 'boolean') payload.transparent = transparent;
     if (themeOverrides && typeof themeOverrides === 'object') payload.themeOverrides = themeOverrides;
-    const response = await call(full ? '/api/preview?full=1' : '/api/preview', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-      body: JSON.stringify(payload),
-    }, 240000);
-    const { url } = await response.json() as { url: string };
-    if (typeof url !== 'string' || !mediaPath.test(url)) throw new Error('素材库返回的视频地址无效。');
+    const file = await source.render(payload, full, signal);
+    const url = '/media/' + basename(file);
+    if (!mediaPath.test(url)) throw new Error('Motion 渲染结果文件名无效。');
+    previews.set(url, file);
     return url;
   }
 
@@ -398,9 +253,7 @@ export function animationLibrary(address: string | undefined, assetDirectory: (i
     const original = resolve(folder, 'original');
     await mkdir(folder, { recursive: true });
     try {
-      const response = await call(path, { signal }, 60000);
-      if (!response.body) throw new Error('素材库没有返回视频文件。');
-      await pipeline(Readable.fromWeb(response.body as unknown as NodeReadableStream), createWriteStream(original), { signal });
+      await pipeline(createReadStream(previews.get(path)!), createWriteStream(original), { signal });
       const media = await inspectMedia(folder, original, id, `${entry.name}.${ext}`, container);
       signal?.throwIfAborted();
       await writeFile(resolve(folder, 'media.json'), JSON.stringify(media));
@@ -412,8 +265,7 @@ export function animationLibrary(address: string | undefined, assetDirectory: (i
     }
   }
 
-  return { catalog, render, media: (path: string, signal: AbortSignal, range?: string) =>
-    call(path, { signal, headers: range ? { Range: range } : undefined }, 60000), makeCard };
+  return { catalog, render, media: (path: string) => previews.get(path), makeCard };
 }
 
 export type AnimationLibrary = ReturnType<typeof animationLibrary>;

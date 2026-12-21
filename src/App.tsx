@@ -5,8 +5,10 @@ import { AiPanel } from './AiPanel';
 import type { AiResult } from './ai';
 import { exportFormats, isExportFormat, type ExportFormat, type Mp4Encoder } from './export-formats';
 import { Inspector } from './Inspector';
+import { requestSeek, type SeekTarget } from './preview-sync';
 import { Preview } from './Preview';
 import { SubtitleRecognition } from './SubtitleRecognition';
+import { editSource, segments, sourceTime, sourceSubtitles, type Segment, type Edit, importTimeline } from './source';
 import { Timeline } from './Timeline';
 import { templateGroups } from './templates/catalog';
 import { MotionConnection, motionSite } from './MotionConnection';
@@ -90,7 +92,8 @@ export function App({ review = false, initialProject, session }: {
   const exportDialog = useRef<HTMLDialogElement>(null);
   const soundInstances = useRef(new Set<HTMLAudioElement>());
   const lastSoundFrame = useRef(-1);
-  const seekTarget = useRef<number>(undefined);
+  const seekTarget = useRef<SeekTarget>(undefined);
+  const seekStarted = useRef<number | undefined>(undefined);
   const mediaId = project?.media.id;
   const [ready, setReady] = useState(!initialProject);
   useEffect(() => {
@@ -155,11 +158,25 @@ export function App({ review = false, initialProject, session }: {
       : project;
   }, [project, tab, aiResult]);
   const caption = project?.subtitles.find(cue => cue.id === captionId);
-  const loopRange = draft ?? selected ?? caption ?? project?.subtitles.find(cue => frame >= cue.start && frame < cue.end);
+
   const timelineSounds = useMemo(() => soundEvents(previewProject?.cards ?? []), [previewProject?.cards]);
   const activeCaption = project?.subtitles.find(cue => frame >= cue.start && frame < cue.end);
   const targetTrack = project ? Math.min(activeTrack, project.tracks.length - 1) : 0;
-  const canSplit = Boolean(selected && frame > selected.start && frame < selected.end);
+  const source = project && segments(project).find(s => s.id === activeId && !draft);
+  const loopRange = draft ?? selected ?? source ?? caption ?? project?.subtitles.find(cue => frame >= cue.start && frame < cue.end);
+  const currentSource = useRef<Segment | undefined>(undefined);
+  function modifySource(id: string, edit: Edit) {
+    if (!project) return;
+    try {
+      const next = editSource(project, id, edit);
+      if (next === project) return;
+      video.current?.pause();
+      silence();
+      commit(current => current === project ? next : current);
+      setActiveId(edit.type === 'split' ? edit.id : edit.type === 'delete' ? undefined : id);
+    } catch (e) { showError(e); }
+  }
+  const canSplit = source ? frame > source.start && frame < source.end : Boolean(selected && frame > selected.start && frame < selected.end);
   const showError = (error: unknown) => setMessage(error instanceof Error ? error.message : String(error));
 
   useEffect(() => {
@@ -308,15 +325,23 @@ export function App({ review = false, initialProject, session }: {
     if (!project || !video.current) return;
     const element = video.current;
     const next = clamp(target, 0, project.media.frames - 1);
-    const time = seconds(next + .1, project.rate);
-    if (Math.abs(element.currentTime - time) > .001) {
-      seekTarget.current = next;
-      element.currentTime = time;
-    }
+    const clip = project.segments?.find(s => s.end > next);
+    currentSource.current = clip;
+    element.playbackRate = clip?.speed ?? 1;
+    if (clip) element.volume = clip.muted ? 0 : (project.sourceVolume ?? 1) * clip.volume;
+    const time = clip ? sourceTime(clip, next) : seconds(next + .1, project.rate);
+    if (!element.seeking) seekStarted.current = performance.now();
+    seekTarget.current = requestSeek(element, next, time);
     lastSoundFrame.current = next - 1;
     silence();
     setFrame(next);
-  }, [project?.media.frames, project?.rate, silence]);
+  }, [project?.media.frames, project?.rate, project?.segments, project?.sourceVolume, silence]);
+
+  useEffect(() => {
+    if (!project || !video.current) return;
+    video.current.pause();
+    seek(frame);
+  }, [mediaId, project?.segments]);
 
   const audition = useCallback((sound: { id: string; gain: number }) => {
     const audio = new Audio(`/api/sound/${sound.id}`);
@@ -333,9 +358,14 @@ export function App({ review = false, initialProject, session }: {
     const element = video.current;
     let callback = 0;
     let videoCallback = 0;
+    const position = (time: number) => {
+      const s = currentSource.current;
+      return s ? s.start + Math.floor((time - s.from) / (s.to - s.from) * (s.end - s.start) + .00001)
+        : playbackFrame(time, project.rate);
+    };
     const update = (now: number) => {
-      if (element.seeking) return;
-      setFrame(clamp(playbackFrame(now, project.rate), 0, project.media.frames - 1));
+      if (element.seeking || seekTarget.current?.queued) return;
+      setFrame(clamp(position(now), currentSource.current?.start ?? 0, (currentSource.current?.end ?? project.media.frames) - 1));
     };
     const videoFrame: VideoFrameRequestCallback = (_, metadata) => {
       if (playing) update(metadata.mediaTime);
@@ -343,15 +373,46 @@ export function App({ review = false, initialProject, session }: {
     };
     if ('requestVideoFrameCallback' in element) videoCallback = element.requestVideoFrameCallback(videoFrame);
     const seeked = () => {
-      if (seekTarget.current !== undefined) { setFrame(seekTarget.current); seekTarget.current = undefined; }
-      else update(element.currentTime);
+      if (element.seeking) return;
+      const target = seekTarget.current;
+      if (!target) return update(element.currentTime);
+      seekStarted.current = performance.now();
+      seekTarget.current = target.queued ? requestSeek(element, target.frame, target.time) : undefined;
+      setFrame(target.frame);
     };
     const tick = () => {
-      if (!element.seeking && !element.paused || element.ended && loop && loopRange) {
-        const next = playbackFrame(element.currentTime, project.rate);
+      // Some decoders never emit seeked after a cancelled range request.
+      // Reopen the same local source once, preserving the latest drag position.
+      const target = seekTarget.current;
+      if (element.seeking && target && seekStarted.current !== undefined &&
+          performance.now() - seekStarted.current > 4000) {
+        seekStarted.current = undefined;
+        const resume = !element.paused;
+        const speed = element.playbackRate;
+        element.load();
+        element.playbackRate = speed;
+        element.currentTime = target.time;
+        target.queued = false;
+        if (resume) void element.play().catch(showError);
+      }
+      if (!element.seeking && seekTarget.current?.queued) seeked();
+      if (!element.seeking && (!element.paused || element.ended && loop && loopRange)) {
+        const next = position(element.currentTime);
+        const clip = currentSource.current;
         if (loop && loopRange && next >= loopRange.end) {
           seek(loopRange.start);
           if (element.paused) void element.play().catch(showError);
+        } else if (clip && next >= clip.end) {
+          if (clip.end < project.media.frames) {
+            const following = project.segments?.find(s => s.start === clip.end);
+            if (following && following.from === clip.to) {
+              currentSource.current = following;
+              element.playbackRate = following.speed;
+              element.volume = following.muted ? 0 : (project.sourceVolume ?? 1) * following.volume;
+              setFrame(following.start);
+            } else seek(clip.end);
+          }
+          else { element.pause(); setFrame(clip.end - 1); }
         } else if (!element.paused) {
           if (typeof element.requestVideoFrameCallback !== 'function') update(element.currentTime);
           if (!muted) {
@@ -463,6 +524,7 @@ export function App({ review = false, initialProject, session }: {
     return typeof id === 'string' ? project?.cards.find(card => card.id === id) : selected;
   }
   function cut(id?: string) {
+    if (!id && source) return modifySource(source.id, { type: 'split', frame, id: 'src-' + crypto.randomUUID() });
     const target = resolveCard(id);
     if (!target) return;
     const parts = split(target, frame);
@@ -479,6 +541,7 @@ export function App({ review = false, initialProject, session }: {
     seek(duplicate.start);
   }
   function remove(id?: string) {
+    if (!id && source) return modifySource(source.id, { type: 'delete' });
     const target = resolveCard(id);
     if (!target) return;
     commit(current => ({ ...current, cards: current.cards.filter(card => card.id !== target.id) }));
@@ -489,7 +552,7 @@ export function App({ review = false, initialProject, session }: {
     if (!element || !project) return;
     if (!element.paused) { element.pause(); silence(); return; }
     if (loop && loopRange && (frame < loopRange.start || frame >= loopRange.end)) seek(loopRange.start);
-    else if (element.ended) seek(0);
+    else if (element.ended || (project.segments && frame === project.media.frames - 1)) seek(0);
     void element.play().catch(showError);
   }
   function toggleLoop() {
@@ -544,7 +607,8 @@ export function App({ review = false, initialProject, session }: {
   }
 
   async function picked(kind: 'media' | 'subtitles' | 'project', event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files ?? []);
+    const file = files.find(f => f.name.toLowerCase() === 'timeline.json') ?? files[0];
     event.target.value = '';
     if (!file) return;
     setMessage('');
@@ -566,10 +630,26 @@ export function App({ review = false, initialProject, session }: {
         setCaptionId(undefined); setTab('subtitles');
       }
       if (kind === 'project') {
-        const imported = JSON.parse(await file.text()) as Project;
+        let imported = JSON.parse(await file.text());
+        const rough = Boolean(imported?.clips && imported.source);
+        const transcript = files.find(f => f.name.toLowerCase() === 'transcript.json');
+        if (files.length > 1 && (!rough || !transcript || files.length !== 2))
+          throw Error('请打开一个工程，或同时选择 timeline.json 和 transcript.json。');
+        if (rough) {
+          if (!project) throw Error('请先导入完整原片，再打开 timeline.json。');
+          imported = importTimeline(project, imported, transcript ? JSON.parse(await transcript.text()) : undefined);
+        }
         const checked = await request<Project>('/api/project', { method: 'POST',
           headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imported) });
-        open(checked);
+        if (rough) {
+          video.current?.pause();
+          commit(current => current === project ? checked : current);
+          setFrame(0);
+          setActiveId(checked.segments?.[0].id);
+          setCaptionId(undefined);
+          setLoop(false);
+          setTab('subtitles');
+        } else open(checked);
       }
     } catch (error) { showError(error); }
     finally { setImportProgress(undefined); setBusy(false); }
@@ -612,7 +692,7 @@ export function App({ review = false, initialProject, session }: {
   }
 
   function applyRecognizedSubtitles(id: string, subtitles: Subtitle[]) {
-    commit(current => current.media.id === id ? { ...current, subtitles } : current);
+    commit(current => current.media.id === id ? { ...current, subtitles: sourceSubtitles(current, subtitles) } : current);
     setCaptionId(undefined);
     setTab('subtitles');
   }
@@ -677,14 +757,14 @@ export function App({ review = false, initialProject, session }: {
         <span><i/>{project ? saved ? review ? '仅本页暂存，关闭前请保存' : '已本地保存' : '请保存项目文件' : '本地编辑工作台'}</span></div>
       <div className="spacer"/>
       <button className="button header-secondary" disabled={busy} onClick={() => mediaPicker.current?.click()}><Upload size={15}/>导入视频</button>
-      <button className="button project-action" title="从电脑打开已有项目文件" aria-label="打开项目" disabled={busy} onClick={() => projectPicker.current?.click()}><FolderOpen size={16} aria-hidden="true"/>打开<span>项目</span></button>
+      <button className="button project-action" title="打开工程，或先载入完整原片再打开粗剪 timeline.json" aria-label="打开项目" disabled={busy} onClick={() => projectPicker.current?.click()}><FolderOpen size={16} aria-hidden="true"/>打开<span>项目 / 粗剪</span></button>
       <button className="button project-action" title={project ? '将当前项目保存为文件' : '请先导入视频或打开项目'} aria-label="保存项目文件" disabled={!project} onClick={saveProject}><Save size={16} aria-hidden="true"/>保存<span>项目</span></button>
       <span className="header-divider last"/>
       <button className="button primary" disabled={!project || running} onClick={() => exportDialog.current?.showModal()}>
         <Download size={16}/>导出</button>
       <input hidden ref={mediaPicker} type="file" accept=".mp4,.mov,.webm" onChange={e => void picked('media', e)}/>
       <input hidden ref={subtitlePicker} type="file" accept=".srt" onChange={e => void picked('subtitles', e)}/>
-      <input hidden ref={projectPicker} type="file" accept=".json" onChange={e => void picked('project', e)}/>
+      <input hidden ref={projectPicker} type="file" multiple accept=".json" onChange={e => void picked('project', e)}/>
     </header>
     <dialog ref={exportDialog} className="export-dialog" aria-labelledby="export-heading">
       <form onSubmit={event => {
@@ -843,7 +923,7 @@ export function App({ review = false, initialProject, session }: {
                 </div>;
               })}
             </section>; }) : !libraryCatalog ? <p className="template-status" role="status">正在读取素材库…</p> :
-              libraryCatalog.error ? <div className="template-status">
+              libraryCatalog.cloudError ? null : libraryCatalog.error ? <div className="template-status">
                 <p role="alert">{libraryCatalog.error}</p>
                 <button type="button" className="button small" onClick={() => { setLibraryCatalog(undefined); refreshLibrary(value => value + 1); }}>刷新目录</button>
               </div> : (() => {
@@ -896,7 +976,7 @@ export function App({ review = false, initialProject, session }: {
           libraryBusy={insertingLibrary}
           rerenderLibraryCard={rerenderLibraryCard}/>
       </div>
-      <Timeline project={previewProject} pendingIds={pendingIds} frame={frame} activeId={draft?.id ?? activeId} activeTrack={targetTrack} selectTrack={setActiveTrack}
+      <Timeline modifySource={modifySource} project={previewProject} pendingIds={pendingIds} frame={frame} activeId={draft?.id ?? activeId} activeTrack={targetTrack} selectTrack={setActiveTrack}
         draggingTemplate={draggingTemplate} seek={seek} select={select} change={change}
         add={add}
         addTrack={() => {

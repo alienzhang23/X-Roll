@@ -26,6 +26,7 @@ export type Card = {
 };
 export type Project = {
   version: 1; media: Media; width: number; height: number; rate: Rate;
+  segments?: import('./source').Segment[]; originalFrames?: number;
   sourceVolume?: number; theme?: ProjectTheme; chapters?: ChapterBarConfig;
   captionStyle?: CaptionBarConfig;
   subtitles: Subtitle[]; tracks: string[]; cards: Card[];

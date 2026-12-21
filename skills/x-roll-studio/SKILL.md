@@ -7,7 +7,7 @@ description: 开始剪辑、口播精剪、自动启动 X-Roll 打开工程审�
 
 ## 入口选择
 
-- 用户说“开始剪辑”或要求口播精剪时，默认执行[口播流程](references/rough-cut.md)到审片。确认原片，分析并逐句挑选 Take，按稿核对口误、重说、气口和漏录，渲染后复查接缝、声音、字幕和关键词。完成后运行 `node scripts/xroll.mjs review OUTDIR`，自动启动或复用本机服务，生成工程，用系统默认浏览器打开并等待首帧。已生成工程直接运行 `node scripts/xroll.mjs open-project FILE`。遵守用户对浏览器的授权范围，未获授权时使用 `--no-browser`，只报告待打开。
+- 用户说“开始剪辑”或要求口播精剪时，默认执行[口播流程](references/rough-cut.md)到审片。确认原片，分析并逐句挑选 Take，按稿核对口误、重说、气口和漏录，渲染后复查接缝、声音、字幕和关键词。完成后运行 `node scripts/xroll.mjs review OUTDIR`，自动启动或复用本机服务，使用完整原片、timeline.json 和 transcript.json 生成可分段修剪的工程，用系统默认浏览器打开并等待首帧。已生成工程直接运行 `node scripts/xroll.mjs open-project FILE`。遵守用户对浏览器的授权范围，未获授权时使用 `--no-browser`，只报告待打开。
 - 只有返回 ready 才报告可审片。使用返回的 session 定位工程，核对剪后时长、字幕和用户要求。若已要求包装，继续用该 session 提交待审核提案。保持页面打开，等待用户审片，不自动接受、导出或发布。
 
 - 用户提供原始口播并要求粗剪、删停顿、去重说、挑 Take 或从原片完成包装时，先读 [基础口播粗剪](references/rough-cut.md)。按 analyze → 智能体审核并填写方案 → render 执行。只要粗剪就交付无字幕、有原声的 MP4 并停止。此流程免费、本地运行，无需登录、Motion Key、编辑器或剪映。
@@ -41,9 +41,9 @@ Pass only versioned `{id, version}` references as siblings of `template`, outsid
 Run `xroll.mjs render-library FILE` with the local X-Roll HTTP service running.
 FILE may be `-` for stdin. Provide an object such as
 `{"template":{"id":"kyoto-glass-chat","version":"1.0.0"},"format":"landscape","durationInFrames":90,"fps":30,"params":{}}`.
-The command returns a local video URL. Local-only services require installed assets. On services with Motion account integration, missing authorized versions can be installed on demand. The existing `submit`
+The command returns a local video URL. X-Roll fetches authorized templates from X-Roll Motion and verifies signed packages before rendering. The existing `submit`
 command still delivers a draft to an open editing project when timeline placement is requested.
-Set `XROLL_ANIMATION_LIBRARY_URL=http://127.0.0.1:4788` for the signed-pack runtime.
+Configure the trusted renderer module directory with `XROLL_MOTION_RENDERER_DIR` in the editor. No separate library service is needed.
 
 ## Work with the current project
 

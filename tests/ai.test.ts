@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { ViteDevServer } from 'vite';
+import type { MotionSource } from '../server/motion-renderer';
+import type { LibraryCatalog } from '../src/animation-library';
 import { motionCloud } from '../server/xroll-motion-cloud';
 import { localEditorApi } from '../server/api';
 import { addProposals } from '../server/proposals';
@@ -32,7 +34,19 @@ async function serve(t: TestContext, handler: (req: IncomingMessage, res: Server
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-async function editor(t: TestContext, base?: string, library = 'http://127.0.0.1:0') {
+async function fixtureSource(t: TestContext, directory: unknown, route: string, bytes: Uint8Array,
+  capture?: (payload: Record<string, unknown>) => void): Promise<MotionSource> {
+  const root = await mkdtemp(join(tmpdir(), 'motion-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, route.slice('/media/'.length));
+  await writeFile(file, bytes);
+  return {
+    directory: async () => directory as LibraryCatalog,
+    render: async payload => { capture?.(payload); return file; },
+  };
+}
+
+async function editor(t: TestContext, base?: string, library?: MotionSource) {
   const root = await mkdtemp(join(tmpdir(), 'xroll-ai-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const folder = join(root, 'assets', media.id);
@@ -66,9 +80,9 @@ async function editor(t: TestContext, base?: string, library = 'http://127.0.0.1
     fingerprint: 'aaaaaaaa',
     appVersion: '0.1.0',
   }));
-  const api = localEditorApi({ XROLL_ANIMATION_LIBRARY_URL: library, ...(base ? {
+  const api = localEditorApi({ ...(base ? {
     XROLL_AI_BASE_URL: base + '/v1', XROLL_AI_MODEL: 'fixture', XROLL_AI_API_KEY: 'fixture-key',
-  } : {}) }, root, cloud);
+  } : {}) }, root, cloud, library);
   let handler!: (req: IncomingMessage, res: ServerResponse, next: () => void) => void;
   const plugin = api.configureServer as (server: ViteDevServer) => void;
   plugin({ middlewares: { use(fn: typeof handler) { handler = fn; } } } as unknown as ViteDevServer);
@@ -90,12 +104,11 @@ test('library catalog reaches the SRT model and agent; versioned inserts survive
   const mapped = { ...asset, id: 'x-roll-core-metric', name: '指标数字滚动卡' };
   const migrated = { ...asset, id: 'x-roll-swiss-compare', name: '双栏擦入对比' };
   const path = '/media/' + 'f'.repeat(64) + '.mp4';
-  const library = process.env.XROLL_TEST_LIBRARY_URL || await serve(t, (req, res) => {
-    if (req.url === '/api/assets') return res.end(JSON.stringify([asset, mapped, { ...mapped, version: '2.0.0' }, migrated]));
-    if (req.url?.startsWith('/api/preview')) return res.end(JSON.stringify({ url: path }));
-    if (req.url === path) return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(source);
-    res.writeHead(404).end();
-  });
+  const expected = [asset, mapped, { ...mapped, version: '2.0.0' }, migrated];
+  const rendered = join(temp, 'rendered.mp4');
+  await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=white:size=320x180:rate=30:duration=1.5',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', rendered]);
+  const library = await fixtureSource(t, { templates: expected }, path, await readFile(rendered));
   let prompt: { libraryTemplates: unknown[]; nativeTemplates: unknown[] } | undefined;
   const provider = await serve(t, async (req, res) => {
     const chunks = [];
@@ -113,7 +126,6 @@ test('library catalog reaches the SRT model and agent; versioned inserts survive
     return data;
   }
   const catalog = await json('/api/agent/templates');
-  const expected = (await (await fetch(library + '/api/assets')).json()).filter((entry: { kind: string }) => entry.kind === 'template');
   assert.equal(catalog.library.length, expected.length);
   assert.equal(catalog.native.length, 10);
   for (const entry of catalog.library as { id: string; nativeId?: Template; name: string; version: string }[]) {
@@ -127,7 +139,7 @@ test('library catalog reaches the SRT model and agent; versioned inserts survive
   assert.ok(previewResponse.ok);
   const previewBytes = await previewResponse.arrayBuffer();
   assert.ok(previewBytes.byteLength >= 128);
-  if (process.env.XROLL_TEST_LIBRARY_URL) assert.equal(previewResponse.status, 206);
+  assert.equal(previewResponse.status, 206);
 
   const upload = await fetch(base + '/api/upload/video?name=source.mp4',
     { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: source });
@@ -200,11 +212,9 @@ test('library catalog reaches the SRT model and agent; versioned inserts survive
   assert.ok(red[0] > 180 && red[1] < 70 && red[2] < 70, String([...red]));
   assert.ok(blue[2] > 180 && blue[0] < 70, String([...blue]));
   assert.ok(yellow[0] > 180 && yellow[1] > 180 && yellow[2] < 70, String([...yellow]));
-  if (process.env.XROLL_TEST_LIBRARY_URL) {
-    const [before, during, after] = await Promise.all(['0.4', '0.9', '2.9'].map(pixel));
-    assert.deepEqual(before, after);
-    assert.notDeepEqual(before, during);
-  }
+  const [before, during, after] = await Promise.all(['0.4', '0.9', '2.9'].map(pixel));
+  assert.deepEqual(before, after);
+  assert.notDeepEqual(before, during);
 });
 
 function post(base: string, project: ReturnType<typeof newProject>, signal?: AbortSignal) {
@@ -270,7 +280,7 @@ test('AI route sends subtitle batches and template metadata, attaches valid sugg
   assert.deepEqual(final.result.suggestions.map(item => [item.card.start, item.card.end]), [[42, 82], [1554, 1594]]);
   assert.deepEqual(final.result.suggestions[0].card.sound, { id: 'tap', offset: 0, gain: .24, muted: false });
   assert.equal(final.result.suggestions[0].card.image, undefined);
-  assert.match(final.result.libraryError ?? '', /素材库服务未连接/);
+  assert.equal(final.result.libraryError, undefined);
   assert.deepEqual(final.result.issues.map(item => item.cueId), ['3', '4', '5', 'unknown']);
   assert.match(final.result.issues[0].message, /模板/);
   assert.match(final.result.issues[1].message, /起止帧/);
@@ -505,18 +515,8 @@ test('transparent library ProRes 4444 inserts, 60fps, themeOverrides, and loopba
       },
     },
   };
-  const library = await serve(t, async (req, res) => {
-    if (req.url === '/api/assets') return res.end(JSON.stringify([asset]));
-    if (req.url?.startsWith('/api/preview')) {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      capturedPreviewBody = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
-      return res.end(JSON.stringify({ url: mediaRoute }));
-    }
-    if (req.url === mediaRoute) return res.writeHead(200, { 'Content-Type': 'video/quicktime' }).end(overlayBytes);
-    res.writeHead(404).end();
-  });
-
+  const library = await fixtureSource(t, { templates: [asset] }, mediaRoute, overlayBytes,
+    payload => { capturedPreviewBody = payload; });
   const base = await editor(t, undefined, library);
   const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8bQAAAAASUVORK5CYII=', 'base64');
   const imgUpload = await fetch(base + '/api/upload/image?name=dot.png', {
@@ -675,19 +675,9 @@ test('agent bridge supports kit defaults, independent style and font selection, 
 
   const capturedPreviews: Record<string, unknown>[] = [];
   const mediaRoute = '/media/' + 'b'.repeat(64) + '.mp4';
-  const library = await serve(t, async (req, res) => {
-    if (req.url === '/api/assets') return res.end(JSON.stringify([tplAsset, bgAsset, fontAsset, styleAsset]));
-    if (req.url === '/api/kits') return res.end(JSON.stringify([kitAsset]));
-    if (req.url?.startsWith('/api/preview')) {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(chunk);
-      capturedPreviews.push(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>);
-      return res.end(JSON.stringify({ url: mediaRoute }));
-    }
-    if (req.url === mediaRoute) return res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(videoBytes);
-    res.writeHead(404).end();
-  });
-
+  const library = await fixtureSource(t, {
+    templates: [tplAsset], backgrounds: [bgAsset], fonts: [fontAsset], styles: [styleAsset], kits: [kitAsset],
+  }, mediaRoute, videoBytes, payload => capturedPreviews.push(payload));
   const base = await editor(t, undefined, library);
   const templatesCatalog = await (await fetch(base + '/api/agent/templates')).json() as {
     library: unknown[];
@@ -842,6 +832,10 @@ test('Motion connection verifies new credentials, submits device headers, surfac
   const response = await ok.text();
   assert.ok(!response.includes(key));
   assert.equal(JSON.parse(response).connected, true);
+  const catalog = await (await fetch(origin + '/api/library/templates?refresh=1')).json();
+  assert.deepEqual(catalog.templates, []);
+  assert.equal(catalog.error, undefined);
+  assert.equal(catalog.cloudError, undefined);
   const bindConflict = await change(boundKey);
   assert.equal(bindConflict.status, 403);
   const bindBody = await bindConflict.json();
@@ -851,4 +845,25 @@ test('Motion connection verifies new credentials, submits device headers, surfac
   assert.ok(!(await change('xrm_' + 'y'.repeat(43))).ok);
   assert.equal((await (await fetch(url)).json()).connected, true);
   assert.equal((await (await change(null)).json()).connected, false);
+});
+
+test('Motion directory exposes online refresh failures and preserves device guidance', async t => {
+  const { MotionCloudError } = await import('../server/xroll-motion-cloud');
+  const base = await editor(t, undefined, {
+    async directory(refresh) {
+      if (refresh) throw new MotionCloudError('设备冲突', {
+        code: 'KEY_BOUND_TO_OTHER_DEVICE', boundDevice: { name: 'Studio' },
+      });
+      return { templates: [], categories: ['线上分类'] };
+    },
+    async render() { throw new Error('unexpected render'); },
+  });
+  const endpoint = base + '/api/library/templates';
+  const initial = await (await fetch(endpoint)).json();
+  assert.deepEqual(initial.categories, ['线上分类']);
+  assert.equal(initial.error, undefined);
+  const failure = await (await fetch(endpoint + '?refresh=1')).json();
+  assert.equal(failure.cloudError, '设备冲突');
+  assert.equal(failure.cloudErrorCode, 'KEY_BOUND_TO_OTHER_DEVICE');
+  assert.equal(failure.cloudBoundDevice.name, 'Studio');
 });

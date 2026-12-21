@@ -401,17 +401,24 @@ def project(args):
         finally:
             conn.close()
 
-    with output.open("rb") as f:
-        media = post("upload/video?name="+quote(output.name), f, output.stat().st_size, "application/octet-stream")
-    if media["rate"]["num"] != FPS*media["rate"]["den"] or media["frames"] != report["frames"]:
-        raise ValueError("X-Roll 导入帧率或时长不匹配")
-    payload = dict(version=1, media=media, width=media["width"], height=media["height"],
-                   rate=media["rate"], tracks=["B-roll 1", "B-roll 2"], cards=[],
-                   subtitles=[dict(cue, id=f"speech-{i}") for i, cue in enumerate(cues)],
+    source = Path(report["source"])
+    if not source.is_file() or digest(source) != report["sha256"]:
+        raise ValueError("完整原片缺失或已改变，请恢复原片后重试。")
+    # Only send the source name and timing fields. The editor maps the 60fps
+    # report and captions to the uploaded original's native frame rate.
+    timeline = {key: report[key] for key in ("sourceDuration", "speed", "fps", "frames")}
+    timeline["source"] = source.name
+    timeline["clips"] = [{k: c[k] for k in ("start", "end", "firstFrame", "endFrame")}
+                         for c in report["clips"]]
+    with source.open("rb") as f:
+        media = post("upload/video?name="+quote(source.name), f, source.stat().st_size, "application/octet-stream")
+    payload = dict(mediaId=media["id"], timeline=timeline, transcript=cues,
                    captionStyle=dict(enabled=not args.no_captions, preset="box", fontSize=44, bottomMargin=8, maxLines=2))
     body = json.dumps(payload, ensure_ascii=False).encode()
-    checked = post("project", body, len(body), "application/json")
-    if (checked["media"]["id"] != media["id"] or checked["subtitles"] != payload["subtitles"]
+    checked = post("project/rough-cut", body, len(body), "application/json")
+    if (checked["media"]["id"] != media["id"] or checked.get("originalFrames") != media["frames"]
+            or len(checked.get("segments", [])) != len(timeline["clips"])
+            or [c["text"] for c in checked["subtitles"]] != [c["text"] for c in cues]
             or checked["captionStyle"]["enabled"] != payload["captionStyle"]["enabled"]):
         raise ValueError("工程校验失败")
     save(target, checked)

@@ -60,6 +60,39 @@ async function renderWav(sources: OverlaySources, output: string, onTime: (time:
   await encode([...args, '-c:a', 'pcm_s16le', '-rf64', 'auto', output], signal, { onTime });
 }
 
+// Seek and encode one range at a time so long recordings don't buffer every
+// branch of a split/concat filter graph. PCM avoids AAC priming at each seam.
+async function assembleSource({ project, work, signal, input }: OverlaySources, job: ExportJob) {
+  const manifest: string[] = [];
+  const rate = rateString(project.rate);
+  const samples = (frame: number) => Math.round(seconds(frame, project.rate) * 48000);
+  for (const clip of project.segments ?? []) {
+    const length = clip.end - clip.start;
+    const duration = seconds(length, project.rate);
+    const file = 'range-' + manifest.length + '.mov';
+    // Include the frame containing the in-point, even for sub-frame slow-motion cuts.
+    const first = Math.floor(clip.from * project.rate.num / project.rate.den + 1e-7);
+    const seek = seconds(first, project.rate);
+    const audio = project.media.audio ? ['-af', [
+      'aresample=48000', 'atrim=start=' + Math.max(0, clip.from - seek).toFixed(9),
+      'asetpts=PTS-STARTPTS', 'atempo=' + clip.speed,
+      'volume=' + (clip.muted ? 0 : clip.volume), 'apad', 'atrim=end_sample=' + (samples(clip.end) - samples(clip.start)),
+    ].join(','), '-c:a', 'pcm_s16le'] : ['-an'];
+    await encode(['-ss', seek.toFixed(9), '-t', (clip.to - seek).toFixed(9), '-i', input,
+      '-vf', [`setpts=(PTS-STARTPTS)/${clip.speed}`, 'tpad=stop_mode=clone:stop_duration=1',
+        'fps=' + rate, 'trim=end_frame=' + length].join(','),
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14', '-bf', '0',
+      ...audio, resolve(work, file)], signal);
+    manifest.push('file ' + file, 'duration ' + duration.toFixed(9));
+    job.progress = .4 * clip.end / project.media.frames;
+  }
+  const script = resolve(work, 'ranges.txt');
+  const output = resolve(work, 'assembled.mov');
+  await writeFile(script, manifest.join('\n') + '\n');
+  await encode(['-f', 'concat', '-safe', '1', '-i', script, '-c', 'copy', output], signal);
+  return output;
+}
+
 async function renderMp4(sources: OverlaySources, output: string, encoder: Mp4Encoder, job: ExportJob,
   onTime: (time: number) => void) {
   const { project, input, work, asset, signal } = sources;
@@ -123,10 +156,13 @@ export async function renderExport({
   const duration = seconds(project.media.frames, project.rate);
   const temporary = resolve(work, `output.${format}`);
   const sources = { project, input, asset, work, videoSources, signal };
-  const onTime = (time: number) => { job.progress = Math.min(.98, time / duration); };
+  const assemble = project.segments && (format === 'mp4' ||
+    (format !== 'wav' && project.cards.some(c => c.template === 'presenter-roam' && !c.video)));
+  const onTime = (time: number) => { job.progress = Math.min(.98, assemble ? .4 + .6 * time / duration : time / duration); };
   try {
     await mkdir(work, { recursive: true });
     const encoding = performance.now();
+    if (assemble) sources.input = await assembleSource(sources, job);
     let stats: { activeFrames: number; overlayFrames: number; renderMs: number; cacheHits?: number };
     if (format === 'wav') {
       job.stage = 'encode';

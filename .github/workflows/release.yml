@@ -1,0 +1,75 @@
+name: Release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Prepare media tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 --version
+      - run: npm ci
+      - run: npm test
+        env:
+          XROLL_ASR_PYTHON: python3
+      - run: npm run build
+      - name: Package editor and Studio
+        id: package
+        run: |
+          tag="v$(node -p "require('./package.json').version")"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          folder="X-Roll-$tag"
+          mkdir -p "stage/$folder" release
+          git archive HEAD -- src server public scripts skills/x-roll-studio package.json package-lock.json tsconfig.json vite.config.ts index.html .env.example .gitignore LICENSE README.md 使用说明.md 配置与开发参考.md | tar -x -C "stage/$folder"
+          cp -r dist "stage/$folder/"
+          test -s "stage/$folder/dist/index.html"
+          test -s "stage/$folder/skills/x-roll-studio/SKILL.md"
+          (cd stage && zip -qr "../release/$folder.zip" "$folder")
+          (cd "stage/$folder/skills" && zip -qr "../../../release/x-roll-studio-$tag.zip" x-roll-studio)
+          cd release
+          for file in *.zip; do unzip -tq "$file"; done
+          sha256sum *.zip > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: release/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "X-Roll $TAG" --generate-notes \
+            --notes "编辑器包包含预构建页面、编辑器服务及 Studio 技能。解压后请先阅读「使用说明.md」与「配置与开发参考.md」。需要 Node.js 22、FFmpeg、ffprobe，首次运行需执行 npm ci。单独更新技能请下载 x-roll-studio 压缩包。Motion 定制渲染组件需另行配置。" \
+            *.zip SHA256SUMS.txt

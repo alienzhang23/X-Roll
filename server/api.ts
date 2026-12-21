@@ -5,8 +5,7 @@ import { mkdir, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Readable, Transform } from 'node:stream';
-import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import type { Plugin } from 'vite';
@@ -22,6 +21,7 @@ import { inspectMedia } from './media';
 import type { VideoSources } from './presenter-frames';
 import { addProposals, renderLibraryProposals } from './proposals';
 import { isMotionCloudError, motionCloud } from './xroll-motion-cloud';
+import { motionSource } from './motion-renderer';
 import { animationLibrary, nativeLibraryId, nativeTemplateCatalog } from './animation-library';
 import { isLibraryClip, isLibraryRef } from '../src/animation-library';
 import { preparePreset } from './tap';
@@ -38,7 +38,14 @@ const integer = (value: unknown): value is number => Number.isSafeInteger(value)
 const between = (value: unknown, min: number, max: number): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 
+import { importTimeline, validateSegments } from '../src/source';
+
 function validateProject(project: Project, media: Media) {
+  if (project.segments !== undefined) {
+    const frames = validateSegments(project.segments, media);
+    project = { ...project, originalFrames: media.frames };
+    media = { ...media, frames };
+  } else if (project.originalFrames !== undefined) throw Error('原片缺少片段数据。');
   if (project.version !== 1 || project.width !== media.width || project.height !== media.height ||
       project.rate?.num !== media.rate.num || project.rate?.den !== media.rate.den ||
       !Array.isArray(project.cards) || project.cards.length > 1000 ||
@@ -164,14 +171,15 @@ function defaultStorageRoot() {
 }
 
 export function localEditorApi(env: Record<string, string | undefined> = process.env, root = defaultStorageRoot(),
-  cloud = motionCloud(env.XROLL_MOTION_KEY ?? process.env.XROLL_MOTION_KEY)): Plugin {
+  cloud = motionCloud(env.XROLL_MOTION_KEY ?? process.env.XROLL_MOTION_KEY),
+  source = motionSource(cloud, env.XROLL_MOTION_RENDERER_DIR)): Plugin {
   const ai = configureAi(env);
   const agent = agentBridge();
   const openings = new Map<string, Project>();
   const speech = localSpeech(root, { ...process.env, ...env });
   const jobs = new Map<string, { job: ExportJob; child: ChildProcess; cancelled: boolean }>();
   const directory = (id: string) => resolve(root, 'assets', id);
-  const library = animationLibrary(env.XROLL_ANIMATION_LIBRARY_URL, directory, cloud);
+  const library = animationLibrary(directory, source);
   const libraryCatalog = async (refresh = false) => {
     const result = await library.catalog(undefined, refresh);
     return { ...result, templates: result.templates.map(entry => ({ ...entry, nativeId: nativeLibraryId(entry) })) };
@@ -233,17 +241,10 @@ export function localEditorApi(env: Record<string, string | undefined> = process
           return json(res, { url: '/api/library/' + path.slice('/media/'.length) });
         }
         if (key && /^[a-f\d]{64}\.(?:mp4|mov|webm|png)$/.test(key) && req.method === 'GET') {
-          const controller = new AbortController();
-          res.once('close', () => controller.abort());
-          const upstream = await library.media('/media/' + key, controller.signal, req.headers.range);
-          for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
-            const value = upstream.headers.get(name);
-            if (value) res.setHeader(name, value);
-          }
-          res.statusCode = upstream.status;
-          if (upstream.body) await pipeline(Readable.fromWeb(upstream.body as unknown as NodeReadableStream), res, { signal: controller.signal });
-          else res.end();
-          return;
+          const file = library.media('/media/' + key);
+          if (!file) return json(res, { error: '预览已过期，请重新生成。' }, 404);
+          const type = key.endsWith('.mov') ? 'video/quicktime' : key.endsWith('.webm') ? 'video/webm' : 'video/mp4';
+          return await stream(req, res, file, type);
         }
         if (key === 'insert' && req.method === 'POST') {
           const data = JSON.parse((await body(req, 64 * 1024)).toString());
@@ -599,6 +600,16 @@ export function localEditorApi(env: Record<string, string | undefined> = process
           if (progress) return progress.finish({ error: error instanceof Error ? error.message : String(error) });
           throw error;
         }
+      }
+      if (url.pathname === '/api/project/rough-cut' && req.method === 'POST') {
+        const data = JSON.parse((await body(req, 8 * 1024 ** 2)).toString());
+        if (!assetId(data?.mediaId) || !Array.isArray(data.transcript) || !Array.isArray(data.timeline?.clips) ||
+            data.timeline.clips.length > 5000 || data.transcript.length > 10000)
+          throw Error('粗剪工程数据无效或片段数量过多。');
+        const media = await mediaFor(data.mediaId);
+        const project = importTimeline(newProject(media), data.timeline, data.transcript);
+        project.captionStyle = data.captionStyle;
+        return json(res, validateProject(project, media));
       }
       const opening = url.pathname === '/api/agent/open-project';
       if ((opening || (route === 'project' && !key)) && req.method === 'POST') {

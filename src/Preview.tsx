@@ -1,5 +1,6 @@
 import { Film, Focus, Maximize, Minimize, Pause, Play, Repeat2, SkipBack, SkipForward, Volume2, VolumeX } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type RefObject } from 'react';
+import { asArt, snapshot, syncClip } from './preview-sync';
 import { drawCards, type Art } from './cards';
 import { active, clamp, seconds, timeLabel, type Card, type Project } from './model';
 import { cardImageIds, isClip } from './templates/catalog';
@@ -13,6 +14,9 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
   error: (message: string) => void; busy: boolean; busyLabel?: string;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const base = useRef<HTMLCanvasElement>(null);
+  const held = useRef(new Map<string, { card: string; pixels: HTMLCanvasElement }>());
+  const waitingSince = useRef<number | undefined>(undefined);
   const images = useRef(new Map<string, Art>());
   const clips = useRef(new Map<string, HTMLVideoElement>());
   const [artRevision, refreshArt] = useState(0);
@@ -33,7 +37,8 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
   const videoIds = JSON.stringify(Object.entries(Object.fromEntries(project?.cards.flatMap(card => card.video
     ? [[isClip(card.template) ? card.id : card.video, card.video]] : []) ?? [])).sort());
   const mediaId = project?.media.id;
-  const sourceVolume = project?.sourceVolume ?? 1;
+  const segment = project?.segments?.find(s => frame >= s.start && frame < s.end);
+  const sourceVolume = (project?.sourceVolume ?? 1) * (segment?.muted ? 0 : segment?.volume ?? 1);
 
   useLayoutEffect(() => {
     if (video.current) video.current.volume = sourceVolume;
@@ -63,13 +68,15 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
     return () => { mounted = false; };
   }, [imageIds]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const elements = clips.current;
     for (const [key, id] of JSON.parse(videoIds) as [string, string][]) {
       const element = document.createElement('video');
-      element.preload = 'auto'; element.muted = true; element.playsInline = true;
+      element.preload = 'metadata'; element.muted = true; element.playsInline = true;
       const repaint = () => refreshArt(value => value + 1);
+      element.addEventListener('loadedmetadata', repaint);
       element.addEventListener('loadeddata', repaint);
+      element.addEventListener('canplay', repaint);
       element.addEventListener('seeked', repaint);
       element.src = `/api/video/${id}`;
       elements.set(key, element);
@@ -81,8 +88,10 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
         element.load();
       }
       elements.clear();
+      held.current.clear();
+      waitingSince.current = undefined;
     };
-  }, [videoIds]);
+  }, [videoIds, mediaId]);
 
   useLayoutEffect(() => {
     const context = canvas.current?.getContext('2d');
@@ -91,28 +100,47 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
     const time = seconds(frame, project.rate);
     const assets = new Map<string, Art>();
     const library = new Map<string, Art>();
+    const primary = video.current;
+    const running = playing && primary && !primary.paused && !primary.seeking && primary.readyState >= 3;
     const inUse = new Map(live.cards.flatMap(card => card.video && active(card, frame)
       ? [[isClip(card.template) ? card.id : card.video, card] as const] : []));
+    const upcoming = new Set(live.cards.flatMap(card => card.video && card.start > frame &&
+      seconds(card.start - frame, project.rate) <= .6 ? [isClip(card.template) ? card.id : card.video] : []));
+    let missing = false;
     for (const [id, element] of clips.current) {
       const card = inUse.get(id);
+      const preload = card || upcoming.has(id) ? 'auto' : 'metadata';
+      if (element.preload !== preload) element.preload = preload;
       if (!card || !Number.isFinite(element.duration)) {
+        if (card && !element.error) missing = true;
+        held.current.delete(id);
         if (!element.paused) element.pause();
         continue;
       }
       const isLibrary = isClip(card.template);
       const targetTime = isLibrary ? seconds(frame - card.origin, project.rate) : time;
-      const desired = Math.min(targetTime, Math.max(0, element.duration - .001));
-      const tolerance = playing ? .12 : seconds(1, project.rate) / 2;
-      if (!element.seeking && Math.abs(element.currentTime - desired) > tolerance) element.currentTime = desired;
-      if (playing && desired === targetTime && element.paused) void element.play().catch(() => undefined);
-      if ((!playing || desired !== targetTime) && !element.paused) element.pause();
-      if (!element.seeking && element.readyState >= 2 && element.videoWidth) {
-        (isLibrary ? library : assets).set(id, { source: element, width: element.videoWidth, height: element.videoHeight });
-      }
+      syncClip(element, targetTime, Boolean(running), seconds(1, project.rate));
+      const last = held.current.get(id);
+      const pixels = snapshot(element, last?.card === card.id ? last.pixels : undefined);
+      if (pixels) {
+        held.current.set(id, { card: card.id, pixels });
+        (isLibrary ? library : assets).set(id, asArt(pixels));
+      } else if (!element.error) missing = true;
     }
-    const primary = video.current;
-    const original = primary && !primary.seeking && primary.readyState >= 2 && primary.videoWidth
-      ? { source: primary, width: primary.videoWidth, height: primary.videoHeight } : undefined;
+    // When scrubbing into a new clip, commit both layers together. A broken
+    // asset must never block the rest of the monitor indefinitely.
+    if (missing) {
+      const now = performance.now();
+      waitingSince.current ??= now;
+      const remaining = 200 - (now - waitingSince.current);
+      if (remaining > 0) {
+        const timer = window.setTimeout(() => refreshArt(value => value + 1), remaining);
+        return () => window.clearTimeout(timer);
+      }
+    } else waitingSince.current = undefined;
+    // Keep the last decoded source visible while the browser replaces its video surface.
+    const source = primary && base.current && snapshot(primary, base.current);
+    const original = source ? asArt(source) : undefined;
     setHitRegions(drawCards(context, live, frame, images.current, { original, assets, library }));
   }, [project, frame, artRevision, draft, playing, video]);
 
@@ -304,8 +332,11 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
       >
         <video key={project.media.id} ref={video} src={`/api/video/${project.media.id}`} preload="auto"
           playsInline muted={muted} onPlay={() => onPlaybackState(true)} onPause={() => onPlaybackState(false)}
+          onSeeking={() => refreshArt(value => value + 1)} onWaiting={() => refreshArt(value => value + 1)}
+          onCanPlay={() => refreshArt(value => value + 1)} onPlaying={() => refreshArt(value => value + 1)}
           onLoadedData={() => refreshArt(value => value + 1)} onSeeked={() => refreshArt(value => value + 1)}
           onEnded={() => onPlaybackState(false)} onError={() => error('原片无法播放。请检查本地素材引用。')}/>
+        <canvas key={`base-${project.media.id}`} ref={base} aria-hidden="true" />
         <canvas ref={canvas} width={project.width} height={project.height} onPointerDown={begin}
           onPointerMove={dragging} onPointerUp={() => end()} onPointerCancel={() => end(true)}
           onPointerLeave={e => { if (!drag.current) e.currentTarget.style.cursor = ''; }}
