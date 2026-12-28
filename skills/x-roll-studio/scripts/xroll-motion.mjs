@@ -1,58 +1,18 @@
-import {execFile} from 'node:child_process';
-import {createHash, randomUUID, verify} from 'node:crypto';
-import {mkdir, readFile, rename, unlink, writeFile} from 'node:fs/promises';
-import {homedir, hostname} from 'node:os';
-import {join} from 'node:path';
-import {promisify} from 'node:util';
+import {createHash, verify} from 'node:crypto';
+import {computeDeviceIdentity} from './device-identity.mjs';
 
-const execFileAsync = promisify(execFile);
 const origin = 'https://xroll.xyz';
 const publicKey = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAu5nVyEEHo5p8wxyaZ1wWcMEVQQXhpg2o7m+/B3i6CMs=\n-----END PUBLIC KEY-----';
 const maxBytes = 4 * 1024 * 1024;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function getCliDeviceHeaders() {
-  let machineId;
-  try {
-    if (process.platform === 'win32') {
-      const {stdout} = await execFileAsync('reg', [
-        'query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid',
-      ], {windowsHide: true, timeout: 3000});
-      machineId = stdout.match(/MachineGuid\s+REG_SZ\s+([^\r\n]+)/i)?.[1]?.trim();
-    } else if (process.platform === 'darwin') {
-      const {stdout} = await execFileAsync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], {timeout: 3000});
-      machineId = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1]?.trim();
-    } else {
-      for (const path of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
-        const value = await readFile(path, 'utf8').catch(() => '');
-        if (value.trim()) { machineId = value.trim(); break; }
-      }
-    }
-  } catch {}
-  let id;
-  if (machineId) {
-    id = sha256(`xroll-device-v1:${process.platform}:${machineId.toLowerCase()}`);
-  } else {
-    const dir = process.platform === 'win32'
-      ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'X-Roll')
-      : join(homedir(), '.x-roll');
-    const file = join(dir, 'device-id');
-    let fallback = (await readFile(file, 'utf8').catch(() => '')).trim();
-    if (!/^[A-Za-z0-9_-]{16,128}$/.test(fallback)) {
-      fallback = randomUUID();
-      await mkdir(dir, {recursive: true});
-      const temp = join(dir, `device-id-${randomUUID()}`);
-      await writeFile(temp, fallback + '\n', {encoding: 'utf8', flag: 'wx'});
-      try { await rename(temp, file); } finally { await unlink(temp).catch(() => {}); }
-    }
-    id = sha256(`xroll-device-v1:fallback:${fallback}`);
-  }
-  const name = (hostname() || 'Unknown-PC').trim().slice(0, 64) || 'Unknown-PC';
+  const device = await computeDeviceIdentity();
   return {
-    'X-XRM-Device-Id': id,
-    'X-XRM-Device-Name': encodeURIComponent(name),
-    'X-XRM-Device-Platform': `${process.platform}-${process.arch}`.slice(0, 40),
-    'X-XRM-App-Version': '0.1.0',
+    'X-XRM-Device-Id': device.id,
+    'X-XRM-Device-Name': encodeURIComponent(device.name),
+    'X-XRM-Device-Platform': device.platform,
+    'X-XRM-App-Version': device.appVersion,
   };
 }
 
