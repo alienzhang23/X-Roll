@@ -32,6 +32,7 @@ const templateIcons = {
   'core-metric': Hash, 'core-ranking': BarChart2, 'core-checklist': ListChecks,
   'core-nametag': UserCheck, 'core-term': BookOpen, 'core-media-compare': Columns2,
   'presenter-roam': Layers3,
+  'core-chapter': FileText, 'core-arrow': ArrowUpRight, 'core-pop': Image, 'core-split': Columns2,
 };
 const done = (job?: ExportJob) => !job || ['done', 'cancelled', 'error'].includes(job.stage);
 

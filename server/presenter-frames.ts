@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { createCanvas, ImageData } from '@napi-rs/canvas';
 import type { Art, VideoFrames } from '../src/cards';
 import { intervals, seconds, type Card, type Media, type Project, type Rate } from '../src/model';
-import { isClip } from '../src/templates/catalog';
+import { isClip, usesOriginalVideo } from '../src/templates/catalog';
 import { ffmpeg, rateString } from './process';
 
 export type VideoSource = { input: string; media: Media };
@@ -76,7 +76,7 @@ export function presenterFrames(project: Project, input: string, sources: VideoS
   requested: Span[]) {
   const groups = new Map<string, Card[]>();
   for (const card of project.cards) {
-    if (card.template !== 'presenter-roam' && !(isClip(card.template) && card.video)) continue;
+    if (!usesOriginalVideo(card.template) && !(isClip(card.template) && card.video)) continue;
     const id = isClip(card.template) ? card.id : card.video ?? '';
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id)!.push(card);

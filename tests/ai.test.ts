@@ -127,7 +127,7 @@ test('library catalog reaches the SRT model and agent; versioned inserts survive
   }
   const catalog = await json('/api/agent/templates');
   assert.equal(catalog.library.length, expected.length);
-  assert.equal(catalog.native.length, 10);
+  assert.equal(catalog.native.length, 14);
   for (const entry of catalog.library as { id: string; nativeId?: Template; name: string; version: string }[]) {
     if (entry.nativeId) assert.equal(entry.name, templates[entry.nativeId].name);
     if (entry.version === '2.0.0') assert.equal(entry.nativeId, undefined);
@@ -149,7 +149,7 @@ test('library catalog reaches the SRT model and agent; versioned inserts survive
   const response = await post(base, project);
   const ai = (await response.text()).trim().split('\n').map(line => JSON.parse(line) as AiEvent).at(-1)!;
   assert.ok('result' in ai);
-  assert.equal(prompt?.nativeTemplates.length, 10);
+  assert.equal(prompt?.nativeTemplates.length, 14);
   assert.equal(prompt?.libraryTemplates.length, expected.length);
   assert.deepEqual(ai.result.issues, []);
   const [suggestion] = ai.result.suggestions;
@@ -299,7 +299,7 @@ test('AI route sends subtitle batches and template metadata, attaches valid sugg
     assert.equal(request.messages[1].role, 'user');
     const data = JSON.parse(request.messages[1].content);
     assert.deepEqual(Object.keys(data).sort(), ['format', 'libraryTemplates', 'nativeTemplates', 'rate', 'subtitles']);
-    assert.equal(data.nativeTemplates.length, 10);
+    assert.equal(data.nativeTemplates.length, 14);
     assert.ok(!data.subtitles.some((cue: { id: string }) => cue.id === '1'));
     assert.deepEqual(Object.keys(data.subtitles[0]).sort(), ['endFrame', 'id', 'startFrame', 'text']);
   }
@@ -370,7 +370,7 @@ test('the portable skill CLI exchanges project data, validates drafts and report
   const context = await cli(['project', '--session', id, '--from', '42', '--to', '82']);
   assert.deepEqual(context.data?.subtitles, [{ id: '2', startFrame: 42, endFrame: 82, text: '示例字幕 2' }]);
   assert.deepEqual(context.data?.cards, []);
-  assert.equal((context.data?.templates as unknown[]).length, 10);
+  assert.equal((context.data?.templates as unknown[]).length, 14);
   const checklist = await cli(['template', 'core-checklist']);
   assert.equal(checklist.data?.primary, 'title');
   const template = await cli(['template', 'core-media-compare']);

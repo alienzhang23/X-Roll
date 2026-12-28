@@ -7,7 +7,7 @@ import { hasActiveCaptions } from '../src/captions';
 import { hasActiveChapterBar } from '../src/chapters';
 import { drawCards, type Art } from '../src/cards';
 import { intervals, seconds, type Card, type Project } from '../src/model';
-import { cardImageIds } from '../src/templates/catalog';
+import { cardImageIds, usesOriginalVideo } from '../src/templates/catalog';
 import { encode } from './export-encoding';
 import { presenterFrames, type VideoSources } from './presenter-frames';
 import { rateString } from './process';
@@ -156,7 +156,7 @@ export async function renderTransparent(sources: OverlaySources, output: string,
       const visuals = await Promise.all(cards.map(async ({ id: _id, sound: _sound, ...visual }) => {
         const cardImages = cardImageIds(visual);
         const images = cardImages.length ? await Promise.all(cardImages.map(id => mediaFingerprint(asset(id)))) : undefined;
-        const video = visual.template === 'presenter-roam' || visual.video
+        const video = usesOriginalVideo(visual.template) || visual.video
           ? await mediaFingerprint(visual.video ? videoSources[visual.video].input : input) : undefined;
         return { ...visual, images, video, ...(video && { projectFrames: project.media.frames }) };
       }));

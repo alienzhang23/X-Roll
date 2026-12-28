@@ -22,11 +22,15 @@ const basic = {
 const groupOrder: Record<string, Group> = {
   headline: 'headline',
   highlight: 'headline',
+  'core-chapter': 'headline',
+  'core-arrow': 'headline',
   'core-metric': 'data',
   'core-ranking': 'data',
   'core-media-compare': 'data',
   'core-checklist': 'process',
   image: 'showcase',
+  'core-pop': 'showcase',
+  'core-split': 'showcase',
   'core-nametag': 'showcase',
   'core-term': 'showcase',
   'presenter-roam': 'showcase',
@@ -34,6 +38,7 @@ const groupOrder: Record<string, Group> = {
 
 export const renderedLibraryTemplate = 'library-video' as const;
 export const mediaClip = 'media-clip' as const;
+export const usesOriginalVideo = (template: string) => template === 'presenter-roam' || template === 'core-split';
 export const isClip = (template: string) => template === renderedLibraryTemplate || template === mediaClip;
 export type Template = keyof typeof basic | typeof coreDefinitions[number]['id'] |
   typeof presenterRoamDef['id'] | typeof renderedLibraryTemplate | typeof mediaClip;

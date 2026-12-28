@@ -5,6 +5,7 @@ import type { ExportFormat, Mp4Encoder } from '../src/export-formats';
 import { hasActiveCaptions } from '../src/captions';
 import { hasActiveChapterBar } from '../src/chapters';
 import { seconds, soundEvents, type Project } from '../src/model';
+import { usesOriginalVideo } from '../src/templates/catalog';
 import { encode } from './export-encoding';
 import { overlayFrames, overlayPlan, rawOverlayInput, renderTransparent, type OverlaySources } from './export-overlay';
 import { rateString } from './process';
@@ -157,7 +158,7 @@ export async function renderExport({
   const temporary = resolve(work, `output.${format}`);
   const sources = { project, input, asset, work, videoSources, signal };
   const assemble = project.segments && (format === 'mp4' ||
-    (format !== 'wav' && project.cards.some(c => c.template === 'presenter-roam' && !c.video)));
+    (format !== 'wav' && project.cards.some(c => usesOriginalVideo(c.template) && !c.video)));
   const onTime = (time: number) => { job.progress = Math.min(.98, assemble ? .4 + .6 * time / duration : time / duration); };
   try {
     await mkdir(work, { recursive: true });

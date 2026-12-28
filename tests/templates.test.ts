@@ -20,10 +20,10 @@ const media: Media = { id: 'original', name: 'motion.mp4', width: 320, height: 1
   rate: { num: 30, den: 1 }, audio: false, proxy: false, waveform: [] };
 const imported = templateGroups.flatMap(group => group.templates).filter(id => templates[id].renderer !== 'basic');
 
-test('all 7 custom templates have controls and independent visible Canvas output in both aspect ratios', () => {
+test('all 11 custom templates have controls and independent visible Canvas output in both aspect ratios', () => {
   assert.deepEqual(templateGroups.map(group => [group.id, group.templates.length]),
-    [['headline', 2], ['data', 3], ['process', 1], ['showcase', 4]]);
-  assert.equal(new Set(imported).size, 7);
+    [['headline', 4], ['data', 3], ['process', 1], ['showcase', 6]]);
+  assert.equal(new Set(imported).size, 11);
   for (const [width, height] of [[480, 270], [270, 480]]) {
     const project = newProject({ ...media, width, height });
     const canvas = createCanvas(width, height);
@@ -53,7 +53,40 @@ test('all 7 custom templates have controls and independent visible Canvas output
       assert.ok(occupied > 120, `${id} ${width}x${height} visible pixels: ${occupied}`);
       seen.add(createHash('sha256').update(pixels).digest('hex'));
     }
-    assert.equal(seen.size, 7);
+    assert.equal(seen.size, 11);
+  }
+});
+
+test('pop and split use attached images and split can swap sides', () => {
+  const project = newProject(media);
+  const canvas = createCanvas(320, 180);
+  const ctx = canvas.getContext('2d');
+  function solid(color: string): Art {
+    const source = createCanvas(80, 80);
+    source.getContext('2d').fillStyle = color;
+    source.getContext('2d').fillRect(0, 0, 80, 80);
+    return { source, width: 80, height: 80 };
+  }
+  const picture = randomUUID();
+  const images = new Map([[picture, solid('#ff0000')]]);
+  const original = solid('#0000ff');
+  const pixel = (x: number) => [...ctx.getImageData(x, 90, 1, 1).data];
+  for (const template of ['core-pop', 'core-split'] as const) {
+    const card = newCard(project, template, 0);
+    card.params = { picture };
+    assert.deepEqual(cardImageIds(card), [picture]);
+    assert.ok(validTemplateValues(template, card.params));
+    project.cards = [card];
+    const draw = () => drawCards(ctx as unknown as CanvasRenderingContext2D, project, 30, images, { original });
+    draw();
+    assert.deepEqual(pixel(template === 'core-pop' ? 160 : 240), [255, 0, 0, 255]);
+    if (template === 'core-split') {
+      assert.deepEqual(pixel(80), [0, 0, 255, 255]);
+      card.params.reverse = true;
+      draw();
+      assert.deepEqual(pixel(80), [255, 0, 0, 255]);
+      assert.deepEqual(pixel(240), [0, 0, 255, 255]);
+    }
   }
 });
 
@@ -85,6 +118,10 @@ test('one MP4 can export all custom templates, including original and shorter al
       videoSources: { alternate: { input: alternate, media: { ...media, id: 'alternate', frames: 30 } } } });
     assert.equal(job.stage, 'done');
     assert.equal(job.metrics?.activeFrames, (imported.length + 1) * 10);
+    const split = project.cards.find(card => card.template === 'core-split')!;
+    const sample = await run(ffmpeg, ['-v', 'error', '-i', output, '-vf',
+      `select='eq(n,${split.start + 4})',format=rgb24,crop=1:1:80:90`, '-frames:v', '1', '-f', 'rawvideo', '-']);
+    assert.ok(sample[2] > 200 && sample[0] < 35 && sample[1] < 35, `split original: ${sample}`);
     const first = originalRoam.start + 4, second = alternateRoam.start + 4;
     const center = await run(ffmpeg, ['-v', 'error', '-i', output, '-vf',
       `select='eq(n,${first})+eq(n,${second})',format=rgb24,crop=1:1:160:90`, '-fps_mode', 'passthrough',

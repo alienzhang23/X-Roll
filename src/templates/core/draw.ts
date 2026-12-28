@@ -570,6 +570,7 @@ function drawArt(
   h: number,
   radius: number,
   fit: 'cover' | 'contain',
+  focusX = .5,
 ) {
   const scale = fit === 'cover'
     ? Math.max(w / art.width, h / art.height)
@@ -580,7 +581,7 @@ function drawArt(
   ctx.beginPath();
   ctx.roundRect(x, y, w, h, radius);
   ctx.clip();
-  ctx.drawImage(art.source as CanvasImageSource, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+  ctx.drawImage(art.source as CanvasImageSource, x + (w - dw) * focusX, y + (h - dh) / 2, dw, dh);
   ctx.restore();
 }
 
@@ -704,9 +705,114 @@ function drawMediaCompare(
   return { x, y, width: w, height: h };
 }
 
+function drawChapter(ctx: Ctx, params: TemplateValues, p: Palette, enter: number, font: string): CoreBounds {
+  const x = 280 - 100 * (1 - enter), y = 400;
+  drawPanel(ctx, p, x, y, 1360, 280);
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.font = `900 110px ${font}`;
+  ctx.fillStyle = p.accent;
+  ctx.fillText(String(params.chapter), x + 175, 540, 250);
+  ctx.fillRect(x + 340, 540 - 75 * enter, 6, 150 * enter);
+  ctx.textAlign = 'left';
+  ctx.font = `800 84px ${font}`;
+  ctx.fillStyle = p.ink;
+  ctx.globalAlpha *= enter;
+  ctx.fillText(fitText(ctx, String(params.title), 890), x + 405 + 45 * (1 - enter), 540);
+  return { x, y, width: 1360, height: 280 };
+}
+
+function drawArrow(ctx: Ctx, params: TemplateValues, p: Palette, enter: number, font: string): CoreBounds {
+  const angle = Number(params.angle) * Math.PI / 180;
+  const dx = Math.cos(angle), dy = Math.sin(angle);
+  const length = Number(params.length);
+  const title = String(params.title).trim();
+  ctx.font = `700 54px ${font}`;
+  const label = fitText(ctx, title, 480);
+  const w = title ? ctx.measureText(label).width + 68 : 0;
+  const h = title ? 106 : 0;
+  const inset = title ? Math.min(w / (2 * Math.abs(dx)), h / (2 * Math.abs(dy))) : 0;
+  const cx = 960 - dx * (length / 2 + inset), cy = 540 - dy * (length / 2 + inset);
+  const tipX = 960 + dx * length / 2, tipY = 540 + dy * length / 2;
+  ctx.save();
+  const travel = length * (1 - enter);
+  ctx.translate(tipX - dx * travel, tipY - dy * travel);
+  ctx.rotate(angle);
+  ctx.scale(enter, enter);
+  ctx.beginPath();
+  ctx.moveTo(-length, 0); ctx.lineTo(0, 0);
+  ctx.moveTo(-48, -38); ctx.lineTo(0, 0); ctx.lineTo(-48, 38);
+  ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.strokeStyle = p.surface; ctx.lineWidth = 28; ctx.stroke();
+  ctx.strokeStyle = p.accent; ctx.lineWidth = 17; ctx.stroke();
+  ctx.restore();
+  if (title) {
+    drawPanel(ctx, p, cx - w / 2, cy - h / 2, w, h, 24);
+    ctx.fillStyle = p.ink;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, cx, cy);
+  }
+  const x = Math.min(cx - w / 2, tipX) - 55, y = Math.min(cy - h / 2, tipY) - 55;
+  return { x, y, width: Math.max(cx + w / 2, tipX) + 55 - x, height: Math.max(cy + h / 2, tipY) + 55 - y };
+}
+
+function drawPop(ctx: Ctx, params: TemplateValues, p: Palette, progress: number, font: string, art?: Art): CoreBounds {
+  const ratio = art ? art.width / art.height : 16 / 9;
+  const title = String(params.title).trim();
+  const size = Number(params.size) / 100;
+  const h = Math.min(title ? 840 : 960, 1720 / ratio) * size, w = h * ratio;
+  const width = Math.max(title ? 480 : 0, w + 32), height = h + (title ? 124 : 32);
+  const back = progress - 1;
+  const scale = 1 + .4 * back * back * (2.7 * back + 1.7);
+  ctx.translate(960, 540);
+  ctx.scale(scale, scale);
+  drawPanel(ctx, p, -width / 2, -height / 2, width, height);
+  const top = -height / 2 + 16;
+  if (art) drawArt(ctx, art, -w / 2, top, w, h, p.radius / 2, 'contain');
+  else {
+    ctx.fillStyle = p.softFill;
+    ctx.fillRect(-w / 2, top, w, h);
+    ctx.fillStyle = p.accent;
+    ctx.font = `600 48px ${font}`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('选择图片', 0, top + h / 2);
+  }
+  if (title) {
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = `700 52px ${font}`;
+    ctx.fillStyle = p.ink;
+    ctx.fillText(fitText(ctx, title, width - 60), 0, height / 2 - 54);
+  }
+  return { x: 960 - width * scale / 2, y: 540 - height * scale / 2, width: width * scale, height: height * scale };
+}
+
+export function drawSplit(ctx: Ctx, params: TemplateValues, theme: ProjectTheme, font: string,
+  width: number, height: number, original?: Art, art?: Art): CoreBounds {
+  const p = pickPalette(params, theme);
+  const half = width / 2, videoX = params.reverse ? half : 0, center = width - videoX - half / 2;
+  ctx.fillStyle = p.surface;
+  ctx.fillRect(0, 0, width, height);
+  if (original) drawArt(ctx, original, videoX, 0, half, height, 0, 'cover', Number(params.subjectX) / 100);
+  const title = String(params.title).trim();
+  const size = Math.min(half * .085, height * .09);
+  ctx.font = `800 ${size}px ${font}`;
+  const lines = title ? wrapLines(ctx, title, half * .86, 3) : [];
+  const textHeight = lines.length * size * 1.3;
+  const imageHeight = height * .88 - textHeight;
+  if (art) drawArt(ctx, art, center - half * .44, height * .05, half * .88, imageHeight, 0, 'contain');
+  const top = art ? height * .95 - textHeight : (height - textHeight) / 2;
+  ctx.fillStyle = p.accent;
+  ctx.fillRect(half - size * .04, 0, size * .08, height);
+  if (!art) ctx.fillRect(center - size, top - size * .6, size * 2, size * .1);
+  ctx.fillStyle = p.ink;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  lines.forEach((line, i) => ctx.fillText(line, center, top + (i + .5) * size * 1.3));
+  return { x: 0, y: 0, width, height };
+}
+
 export function drawCore(
   ctx: Ctx,
-  kind: CoreKind,
+  kind: Exclude<CoreKind, 'split'>,
   params: TemplateValues,
   theme: ProjectTheme,
   elapsed: number,
@@ -717,6 +823,16 @@ export function drawCore(
   const palette = pickPalette(params, theme);
   const activeFont = params.useTheme === false && !params.fontFamily ? DEFAULT_FONT_STACK : font;
   switch (kind) {
+    case 'chapter':
+    case 'arrow':
+    case 'pop': {
+      const { alpha, enter } = envelope(elapsed, duration);
+      ctx.globalAlpha *= alpha;
+      if (kind === 'chapter') return drawChapter(ctx, params, palette, enter, activeFont);
+      if (kind === 'arrow') return drawArrow(ctx, params, palette, enter, activeFont);
+      return drawPop(ctx, params, palette, phase(elapsed, 0, Math.min(.45, duration * .4)), activeFont,
+        images?.get(String(params.picture)));
+    }
     case 'metric': return drawMetric(ctx, params, palette, elapsed, duration, activeFont);
     case 'ranking': return drawRanking(ctx, params, palette, elapsed, duration, activeFont);
     case 'checklist': return drawChecklist(ctx, params, palette, elapsed, duration, activeFont);

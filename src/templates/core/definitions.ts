@@ -214,6 +214,50 @@ export const coreDefinitions = [
       ...coreStyleControls,
     ],
   },
+  {
+    id: 'core-chapter', variant: 'chapter', name: '基础章节标题',
+    description: '章节序号和标题滑入，适合段落切换', defaultDuration: 2.6,
+    defaults: { ...styleDefaults, chapter: '01', title: '开始剪辑' },
+    controls: [
+      { key: 'chapter', label: '章节序号', type: 'text' },
+      { key: 'title', label: '章节标题', type: 'text' },
+      ...coreStyleControls,
+    ],
+  },
+  {
+    id: 'core-arrow', variant: 'arrow', name: '箭头指示标注',
+    description: '指向操作位置，可调整方向和长度，文字可留空', defaultDuration: 2.4,
+    defaults: { ...styleDefaults, title: '点击这里', angle: -35, length: 260 },
+    controls: [
+      { key: 'title', label: '标注文字', type: 'text' },
+      { key: 'angle', label: '方向', type: 'range', min: -180, max: 180, step: 1, unit: '°' },
+      { key: 'length', label: '箭头长度', type: 'range', min: 100, max: 420, step: 10, unit: 'px' },
+      ...coreStyleControls,
+    ],
+  },
+  {
+    id: 'core-pop', variant: 'pop', name: '图片弹入展示',
+    description: '截图或照片弹入，保持原图比例，支持配文', defaultDuration: 3.5,
+    defaults: { ...styleDefaults, picture: '', title: '效果展示', size: 80 },
+    controls: [
+      { key: 'picture', label: '展示图片', type: 'image' },
+      { key: 'title', label: '图片说明', type: 'text' },
+      { key: 'size', label: '展示大小', type: 'range', min: 30, max: 100, step: 5, unit: '%' },
+      ...coreStyleControls,
+    ],
+  },
+  {
+    id: 'core-split', variant: 'split', name: '基础左右分屏',
+    description: '原片与图片或文字左右分屏，适合边讲边演示', defaultDuration: 5,
+    defaults: { ...styleDefaults, title: '操作演示', picture: '', reverse: false, subjectX: 50 },
+    controls: [
+      { key: 'title', label: '演示标题', type: 'text' },
+      { key: 'picture', label: '演示图片', type: 'image' },
+      { key: 'reverse', label: '原片放右侧', type: 'toggle' },
+      { key: 'subjectX', label: '原片取景位置', type: 'range', min: 0, max: 100, step: 1, unit: '%' },
+      ...coreStyleControls,
+    ],
+  },
 ] as const satisfies readonly OverlayDefinition[];
 
 export type CoreKind = typeof coreDefinitions[number]['variant'];

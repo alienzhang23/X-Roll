@@ -2,7 +2,7 @@ import { seconds, templates, type Card, type Project } from '../model';
 import { resolveTheme } from '../theme';
 import type { Art, VideoFrames } from '../cards';
 import { renderParameters } from './catalog';
-import { drawCore } from './core/draw';
+import { drawCore, drawSplit } from './core/draw';
 import type { CoreKind } from './core/definitions';
 import { presenterGeometryAt, type PresenterParams } from './presenter';
 
@@ -64,9 +64,15 @@ export function drawCustomTemplate(ctx: CanvasRenderingContext2D, project: Proje
       }
       return { x, y, width: w, height: h };
     }
+    if (definition.variant === 'split') {
+      const x = offsetX + Number(params.offsetX) * scale, y = offsetY + Number(params.offsetY) * scale;
+      ctx.translate(x, y);
+      const box = drawSplit(ctx, params, theme, family, width, height, videos?.original, images?.get(String(params.picture)));
+      return { ...box, x, y };
+    }
     ctx.translate(X, Y);
     ctx.scale(scale, scale);
-    const box = drawCore(ctx, definition.variant as CoreKind, params, theme,
+    const box = drawCore(ctx, definition.variant as Exclude<CoreKind, 'split'>, params, theme,
       elapsed, duration, String(params.fontFamily || family), images);
     return { x: X + box.x * scale, y: Y + box.y * scale, width: box.width * scale, height: box.height * scale };
   } finally {
