@@ -18,6 +18,7 @@ import { localSpeech } from './speech';
 import type { ExportJob } from './export';
 import { ffprobe, run } from './process';
 import { inspectMedia } from './media';
+import { prepareSegmentPreview } from './segment-preview';
 import type { VideoSources } from './presenter-frames';
 import { addProposals, renderLibraryProposals } from './proposals';
 import { isMotionCloudError, motionCloud } from './xroll-motion-cloud';
@@ -610,6 +611,20 @@ export function localEditorApi(env: Record<string, string | undefined> = process
         const project = importTimeline(newProject(media), data.timeline, data.transcript);
         project.captionStyle = data.captionStyle;
         return json(res, validateProject(project, media));
+      }
+      if (route === 'cuts' && assetId(key)) {
+        const dir = resolve(directory(key), 'cuts');
+        if (req.method === 'POST' && extra === undefined) {
+          const segments = JSON.parse((await body(req, 2 * 1024 ** 2)).toString());
+          const media = await mediaFor(key);
+          const controller = new AbortController();
+          res.once('close', () => controller.abort());
+          const hash = await prepareSegmentPreview(dir, previewInputFor(media).file, media, segments, controller.signal);
+          return json(res, { url: `/api/cuts/${key}/${hash}` });
+        }
+        if ((req.method === 'GET' || req.method === 'HEAD') && /^[a-f0-9]{64}$/.test(extra)) {
+          return await stream(req, res, resolve(dir, extra + '.mp4'), 'video/mp4');
+        }
       }
       const opening = url.pathname === '/api/agent/open-project';
       if ((opening || (route === 'project' && !key)) && req.method === 'POST') {

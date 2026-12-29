@@ -5,9 +5,10 @@ import { drawCards, type Art } from './cards';
 import { active, clamp, seconds, timeLabel, type Card, type Project } from './model';
 import { cardImageIds, isClip } from './templates/catalog';
 
-export function Preview({ project, frame, video, playing, toggle, seek, loop, toggleLoop, selected,
+export function Preview({ project, preview, frame, video, playing, toggle, seek, loop, toggleLoop, selected,
   select, change, openMedia, muted, setMuted, onPlaybackState, error, busy, busyLabel }: {
   project?: Project; frame: number; video: RefObject<HTMLVideoElement | null>; playing: boolean;
+  preview: { url?: string; status?: string; fallback?: () => void };
   toggle: () => void; seek: (frame: number) => void; loop: boolean; toggleLoop: () => void;
   selected?: Card; select: (id: string) => void; change: (card: Card) => void; openMedia: () => void;
   muted: boolean; setMuted: (muted: boolean) => void; onPlaybackState: (playing: boolean) => void;
@@ -37,12 +38,12 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
   const videoIds = JSON.stringify(Object.entries(Object.fromEntries(project?.cards.flatMap(card => card.video
     ? [[isClip(card.template) ? card.id : card.video, card.video]] : []) ?? [])).sort());
   const mediaId = project?.media.id;
-  const segment = project?.segments?.find(s => frame >= s.start && frame < s.end);
+  const segment = preview.url ? undefined : project?.segments?.find(s => frame >= s.start && frame < s.end);
   const sourceVolume = (project?.sourceVolume ?? 1) * (segment?.muted ? 0 : segment?.volume ?? 1);
 
   useLayoutEffect(() => {
     if (video.current) video.current.volume = sourceVolume;
-  }, [mediaId, sourceVolume, video]);
+  }, [mediaId, preview.url, sourceVolume, video]);
 
   useLayoutEffect(() => {
     if (!viewport.current) return;
@@ -306,6 +307,7 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
     onPointerDown={() => { if (fullscreen) revealControls(playing); }}
   >
     <div className="panel-heading"><h2>节目监看</h2><div className="heading-meta"><Focus size={14}/>
+      {preview.status && <span>{preview.status}</span>}
       <span>{project ? `${project.width} × ${project.height}` : '适应窗口'}</span></div></div>
     <div className="viewport" ref={viewport}>
       {project ? <div
@@ -330,12 +332,13 @@ export function Preview({ project, frame, video, playing, toggle, seek, loop, to
           }
         }}
       >
-        <video key={project.media.id} ref={video} src={`/api/video/${project.media.id}`} preload="auto"
+        <video key={preview.url ?? project.media.id} ref={video} data-media-id={project.media.id}
+          data-timeline={preview.url ? 'cut' : 'source'} src={preview.url ?? `/api/video/${project.media.id}`} preload="auto"
           playsInline muted={muted} onPlay={() => onPlaybackState(true)} onPause={() => onPlaybackState(false)}
           onSeeking={() => refreshArt(value => value + 1)} onWaiting={() => refreshArt(value => value + 1)}
           onCanPlay={() => refreshArt(value => value + 1)} onPlaying={() => refreshArt(value => value + 1)}
           onLoadedData={() => refreshArt(value => value + 1)} onSeeked={() => refreshArt(value => value + 1)}
-          onEnded={() => onPlaybackState(false)} onError={() => error('原片无法播放。请检查本地素材引用。')}/>
+          onEnded={() => onPlaybackState(false)} onError={preview.fallback ?? (() => error('原片无法播放。请检查本地素材引用。'))}/>
         <canvas key={`base-${project.media.id}`} ref={base} aria-hidden="true" />
         <canvas ref={canvas} width={project.width} height={project.height} onPointerDown={begin}
           onPointerMove={dragging} onPointerUp={() => end()} onPointerCancel={() => end(true)}

@@ -6,6 +6,7 @@ import type { AiResult } from './ai';
 import { exportFormats, isExportFormat, type ExportFormat, type Mp4Encoder } from './export-formats';
 import { Inspector } from './Inspector';
 import { requestSeek, type SeekTarget } from './preview-sync';
+import { useSegmentPreview } from './useSegmentPreview';
 import { Preview } from './Preview';
 import { SubtitleRecognition } from './SubtitleRecognition';
 import { editSource, segments, sourceTime, sourceSubtitles, type Segment, type Edit, importTimeline } from './source';
@@ -96,6 +97,7 @@ export function App({ review = false, initialProject, session }: {
   const seekTarget = useRef<SeekTarget>(undefined);
   const seekStarted = useRef<number | undefined>(undefined);
   const mediaId = project?.media.id;
+  const preview = useSegmentPreview(project, playing);
   const [ready, setReady] = useState(!initialProject);
   useEffect(() => {
     const player = video.current;
@@ -104,7 +106,7 @@ export function App({ review = false, initialProject, session }: {
     if (player.readyState >= 2) loaded();
     else player.addEventListener('loadeddata', loaded);
     return () => player.removeEventListener('loadeddata', loaded);
-  }, [mediaId, ready]);
+  }, [mediaId, preview.url, ready]);
   const selectedKit = libraryCatalog?.kits?.find(k => k.id + '@' + k.version === kitFilter);
   const kitRef = useMemo(() => selectedKit ? { id: selectedKit.id, version: selectedKit.version } : undefined, [selectedKit]);
   const libraryItems = libraryCatalog?.templates ?? [];
@@ -326,7 +328,8 @@ export function App({ review = false, initialProject, session }: {
     if (!project || !video.current) return;
     const element = video.current;
     const next = clamp(target, 0, project.media.frames - 1);
-    const clip = project.segments?.find(s => s.end > next);
+    // Async insertions may complete after the player has switched to the cut timeline.
+    const clip = element.dataset.timeline === 'cut' ? undefined : project.segments?.find(s => s.end > next);
     currentSource.current = clip;
     element.playbackRate = clip?.speed ?? 1;
     if (clip) element.volume = clip.muted ? 0 : (project.sourceVolume ?? 1) * clip.volume;
@@ -336,13 +339,14 @@ export function App({ review = false, initialProject, session }: {
     lastSoundFrame.current = next - 1;
     silence();
     setFrame(next);
-  }, [project?.media.frames, project?.rate, project?.segments, project?.sourceVolume, silence]);
+  }, [project?.media.frames, project?.rate, project?.segments, project?.sourceVolume, preview.url, silence]);
 
   useEffect(() => {
     if (!project || !video.current) return;
     video.current.pause();
+    setPlaying(false);
     seek(frame);
-  }, [mediaId, project?.segments]);
+  }, [mediaId, project?.segments, preview.url]);
 
   const audition = useCallback((sound: { id: string; gain: number }) => {
     const audio = new Audio(`/api/sound/${sound.id}`);
@@ -475,7 +479,7 @@ export function App({ review = false, initialProject, session }: {
       });
       commit(current => current.media.id === project.media.id
         ? { ...current, cards: [...current.cards, { ...card, track: Math.min(card.track, current.tracks.length - 1) }] } : current);
-      if (video.current?.getAttribute('src') === `/api/video/${project.media.id}`) {
+      if (video.current?.dataset.mediaId === project.media.id) {
         setDraftId(undefined);
         setActiveId(card.id);
         seek(card.start);
@@ -509,7 +513,7 @@ export function App({ review = false, initialProject, session }: {
           theme: project.theme,
         }),
       });
-      if (video.current?.getAttribute('src') === `/api/video/${project.media.id}`) {
+      if (video.current?.dataset.mediaId === project.media.id) {
         change({
           ...card,
           video: rendered.video,
@@ -955,7 +959,7 @@ export function App({ review = false, initialProject, session }: {
             activeId={draftId} busy={busy} select={selectDraft} accept={acceptAi} dismiss={dismissDraft}
             applySetting={applyAiSetting} dismissSetting={dismissAiSetting}/>}
         </aside>
-        <Preview project={previewProject} frame={frame} video={video} playing={playing} toggle={toggle} seek={seek}
+        <Preview project={previewProject} preview={preview} frame={frame} video={video} playing={playing} toggle={toggle} seek={seek}
           loop={loop} toggleLoop={toggleLoop} selected={draft ?? selected}
           select={id => { if (id !== draftId) select(id); }} change={change} muted={muted}
           setMuted={value => { if (value) silence(); setMuted(value); }} onPlaybackState={value => {

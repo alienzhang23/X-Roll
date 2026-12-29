@@ -31,8 +31,10 @@ function audioMix(project: Project, firstInput: number, includeSource: boolean, 
   });
   const voice = includeSource && project.media.audio;
   if (voice) {
+    // Keep the first input alive until the MP4 time limit. When video and audio are
+    // encoded together, padding after amix can replace buffered narration with silence.
     const mixVolume = (project.sourceVolume ?? 1) * .95;
-    filters.push(`[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,volume=${mixVolume}[voice]`);
+    filters.push(`[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,volume=${mixVolume},apad[voice]`);
   }
   sounds.forEach((event, i) => {
     const delay = Math.round(seconds(event.frame, project.rate) * 48000);
@@ -40,7 +42,9 @@ function audioMix(project: Project, firstInput: number, includeSource: boolean, 
   });
   if (sounds.length) {
     const mix = (voice ? '[voice]' : '') + sounds.map((_, i) => `[a${i}]`).join('');
-    filters.push(`${mix}amix=inputs=${sounds.length + Number(voice)}:duration=longest:normalize=0,apad,alimiter=limit=0.96:level=0:latency=1[mix]`);
+    const duration = voice ? 'first' : 'longest';
+    const pad = voice ? '' : ',apad';
+    filters.push(`${mix}amix=inputs=${sounds.length + Number(voice)}:duration=${duration}:normalize=0${pad},alimiter=limit=0.96:level=0:latency=1[mix]`);
   }
   return { inputs, filters, soundCount: sounds.length };
 }
@@ -63,9 +67,13 @@ async function renderWav(sources: OverlaySources, output: string, onTime: (time:
 
 // Seek and encode one range at a time so long recordings don't buffer every
 // branch of a split/concat filter graph. PCM avoids AAC priming at each seam.
-async function assembleSource({ project, work, signal, input }: OverlaySources, job: ExportJob) {
+export async function assembleSource({ project, work, signal, input }: Pick<OverlaySources, 'project' | 'work' | 'signal' | 'input'>,
+  options: { preview?: boolean; job?: ExportJob }) {
   const manifest: string[] = [];
   const rate = rateString(project.rate);
+  const preview = options.preview;
+  const scale = Math.min(1, 1280 / Math.max(project.width, project.height));
+  const even = (size: number) => Math.max(2, 2 * Math.round(size * scale / 2));
   const samples = (frame: number) => Math.round(seconds(frame, project.rate) * 48000);
   for (const clip of project.segments ?? []) {
     const length = clip.end - clip.start;
@@ -81,16 +89,20 @@ async function assembleSource({ project, work, signal, input }: OverlaySources, 
     ].join(','), '-c:a', 'pcm_s16le'] : ['-an'];
     await encode(['-ss', seek.toFixed(9), '-t', (clip.to - seek).toFixed(9), '-i', input,
       '-vf', [`setpts=(PTS-STARTPTS)/${clip.speed}`, 'tpad=stop_mode=clone:stop_duration=1',
-        'fps=' + rate, 'trim=end_frame=' + length].join(','),
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '14', '-bf', '0',
+        'fps=' + rate, 'trim=end_frame=' + length,
+        ...(preview ? [`scale=${even(project.width)}:${even(project.height)}:flags=fast_bilinear`, 'format=yuv420p'] : []),
+      ].join(','),
+      '-c:v', 'libx264', ...(preview ? ['-preset', 'ultrafast', '-crf', '22', '-g', '30', '-threads', '4']
+        : ['-preset', 'veryfast', '-crf', '14']), '-bf', '0',
       ...audio, resolve(work, file)], signal);
     manifest.push('file ' + file, 'duration ' + duration.toFixed(9));
-    job.progress = .4 * clip.end / project.media.frames;
+    if (options.job) options.job.progress = .4 * clip.end / project.media.frames;
   }
   const script = resolve(work, 'ranges.txt');
-  const output = resolve(work, 'assembled.mov');
+  const output = resolve(work, preview ? 'preview.mp4' : 'assembled.mov');
   await writeFile(script, manifest.join('\n') + '\n');
-  await encode(['-f', 'concat', '-safe', '1', '-i', script, '-c', 'copy', output], signal);
+  await encode(['-f', 'concat', '-safe', '1', '-i', script, '-c', 'copy',
+    ...(preview && project.media.audio ? ['-c:a', 'aac', '-b:a', '160k'] : []), output], signal);
   return output;
 }
 
@@ -163,7 +175,7 @@ export async function renderExport({
   try {
     await mkdir(work, { recursive: true });
     const encoding = performance.now();
-    if (assemble) sources.input = await assembleSource(sources, job);
+    if (assemble) sources.input = await assembleSource(sources, { job });
     let stats: { activeFrames: number; overlayFrames: number; renderMs: number; cacheHits?: number };
     if (format === 'wav') {
       job.stage = 'encode';

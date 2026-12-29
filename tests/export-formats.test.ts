@@ -21,10 +21,11 @@ function card(project: Project, start: number, end: number, track = 0) {
     title: 'X-Roll', x: .1, y: .2, color: track ? '#33dd22' : '#ff3355', motion: 'fade' as const };
 }
 
-function render(directory: string, project: Project, name: string, format: ExportFormat, signal = new AbortController().signal) {
+function render(directory: string, project: Project, name: string, format: ExportFormat, signal = new AbortController().signal,
+  input = join(directory, 'source.mp4')) {
   const job: ExportJob = { id: name, stage: 'prepare', progress: 0 };
   const output = join(directory, `${name}.${format}`);
-  const promise = renderExport({ project, format, input: join(directory, 'source.mp4'), output,
+  const promise = renderExport({ project, format, input, output,
     work: join(directory, name), cache: join(directory, 'cache'), asset: id => join(directory, `${id}.wav`), job, signal });
   return { job, output, promise };
 }
@@ -119,6 +120,33 @@ test('preferred hardware encoding falls back to software for an odd-sized MP4', 
     const probe = await videoProbe(output);
     assert.equal(probe.streams[0].pix_fmt, 'yuv444p');
     assert.equal(probe.frames.length, 6);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('MP4 keeps narration through the final frames after short sound effects end', { timeout: 60000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'xroll-voice-tail-'));
+  try {
+    const project = newProject({ ...projectFixture().media, frames: 120, rate: { num: 30, den: 1 } });
+    const input = join(directory, 'source.mov');
+    await run(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x96:r=30:d=4',
+      '-f', 'lavfi', '-i', 'sine=f=670:r=48000:d=4', '-ac', '2',
+      '-c:v', 'libx264', '-bf', '0', '-c:a', 'pcm_s16le', input]);
+    await writeFile(join(directory, 'pop.wav'), presetWave('pop'));
+    await writeFile(join(directory, 'tap.wav'), presetWave('tap'));
+    project.cards = ['pop', 'tap'].map((id, i) => ({
+      ...card(project, 20 + 20 * i, 35 + 20 * i), sound: { id, offset: 0, gain: .4, muted: false },
+    }));
+    const mixed = render(directory, project, 'mixed', 'mp4', undefined, input);
+    await mixed.promise;
+    const pcm = await run(ffmpeg, ['-v', 'error', '-i', mixed.output, '-vn', '-ac', '1', '-ar', '48000', '-f', 's16le', '-']);
+    // Inspect the timeline, excluding any AAC padding after the project end.
+    const end = 4 * 48000;
+    assert.ok(pcm.length >= end * 2);
+    for (let start = end - 24000; start < end; start += 2400) {
+      let energy = 0;
+      for (let i = start; i < start + 2400; i++) energy += pcm.readInt16LE(i * 2) ** 2;
+      assert.ok(Math.sqrt(energy / 2400) > 500, `missing narration at ${start / 48000}s`);
+    }
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { renderExport } from '../server/export';
+import { prepareSegmentPreview } from '../server/segment-preview';
 import { ffmpeg, ffprobe, run } from '../server/process';
 import { newCard, newProject } from '../src/model';
 import { defaultChapterBar } from '../src/chapters';
@@ -55,24 +56,54 @@ test('ripple deletion trims crossing cards, removes contained captions and moves
   assert.deepEqual(fast.subtitles.map(c => c.start), [0,15]);
 });
 
+async function makeSource(input: string) {
+  await run(ffmpeg, ['-v','error','-f','lavfi','-i',
+    'color=red:s=160x90:r=30:d=2[r];color=blue:s=160x90:r=30:d=2[b];[r][b]concat=n=2:v=1:a=0',
+    '-f','lavfi','-i','sine=frequency=440:duration=4','-c:v','libx264','-c:a','aac',input]);
+}
+
+async function checkCutVideo(output: string) {
+  const streams = JSON.parse(String(await run(ffprobe, ['-v','error','-show_streams','-of','json',output]))).streams;
+  assert.equal(Number(streams[0].nb_frames), 45);
+  assert.ok(Math.abs(Number(streams[1].duration) - 1.5) < .03);
+  const rgb = await run(ffmpeg, ['-v','error','-i',output,'-vf','scale=1:1','-pix_fmt','rgb24','-f','rawvideo','-']);
+  assert.ok(rgb[14*3] > 200 && rgb[15*3+2] > 200);
+  const pcm = await run(ffmpeg, ['-v','error','-i',output,'-ar','8000','-ac','1','-f','s16le','-']);
+  return pcm;
+}
+
 test('MP4 uses original ranges, speed and segment mute', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'xroll-cuts-'));
   try {
     const input = join(dir, 'talk.mp4'), output = join(dir, 'out.mp4');
-    await run(ffmpeg, ['-v','error','-f','lavfi','-i',
-      'color=red:s=160x90:r=30:d=2[r];color=blue:s=160x90:r=30:d=2[b];[r][b]concat=n=2:v=1:a=0',
-      '-f','lavfi','-i','sine=frequency=440:duration=4','-c:v','libx264','-c:a','aac',input]);
+    await makeSource(input);
     const fast = editSource(p, a, { type: 'speed', value: 2, all: false });
     const project = editSource(fast, b, { type: 'mute' });
     await renderExport({ project, input, output, work: join(dir, 'work'), asset: () => '',
       job: { id: 'cuts', stage: 'prepare', progress: 0 }, signal: new AbortController().signal });
-    const streams = JSON.parse(String(await run(ffprobe, ['-v','error','-show_streams','-of','json',output]))).streams;
-    assert.equal(Number(streams[0].nb_frames), 45);
-    assert.ok(Math.abs(Number(streams[1].duration) - 1.5) < .03);
-    const rgb = await run(ffmpeg, ['-v','error','-i',output,'-vf','scale=1:1','-pix_fmt','rgb24','-f','rawvideo','-']);
-    assert.ok(rgb[14*3] > 200 && rgb[15*3+2] > 200);
-    const pcm = await run(ffmpeg, ['-v','error','-i',output,'-ar','8000','-ac','1','-f','s16le','-']);
+    const pcm = await checkCutVideo(output);
     assert.ok(pcm.subarray(2000,6000).some(n => n > 0));
     assert.ok(pcm.subarray(12000,20000).every(n => n === 0));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('continuous preview matches edited frames, preserves mute and tail audio and invalidates stale cuts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xroll-preview-'));
+  try {
+    const signal = new AbortController().signal;
+    const input = join(dir, 'talk.mp4');
+    await makeSource(input);
+    const prepare = (list: NonNullable<typeof p.segments>, path = input) =>
+      prepareSegmentPreview(dir, path, original.media, list, signal);
+    const fast = editSource(p, a, { type: 'speed', value: 2, all: false });
+    const list = editSource(fast, a, { type: 'mute' }).segments!;
+    const key = await prepare(list);
+    const output = join(dir, key + '.mp4');
+    const pcm = await checkCutVideo(output);
+    assert.ok(pcm.subarray(1200,6000).every(n => n === 0));
+    assert.ok(pcm.subarray(22100,23700).some(n => n > 0));
+    assert.equal(await prepare(structuredClone(list), join(dir, 'absent.mp4')), key);
+    assert.notEqual(await prepare(fast.segments!), key);
+    await assert.rejects(prepare([{ ...list[0], end: 999 }]), /切点/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
